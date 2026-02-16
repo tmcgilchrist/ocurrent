@@ -12,9 +12,9 @@ homepage: "https://github.com/ocurrent/ocurrent"
 doc: "https://ocurrent.github.io/ocurrent/"
 bug-reports: "https://github.com/ocurrent/ocurrent/issues"
 depends: [
-  "dune" {>= "3.3"}
+  "dune" {>= "3.16"}
   "current" {= version}
-  "ocaml" {>= "4.12.0"}
+  "ocaml" {>= "5.2.0"}
   "yojson"
   "odoc" {with-doc}
 ]

@@ -42,11 +42,11 @@ homepage: "https://github.com/ocurrent/ocurrent"
 doc: "https://ocurrent.github.io/ocurrent/"
 bug-reports: "https://github.com/ocurrent/ocurrent/issues"
 depends: [
-  "dune" {>= "3.3"}
+  "dune" {>= "3.16"}
   "current" {= version}
   "current_git" {= version}
   "current_web" {= version}
-  "ocaml" {>= "4.12.0"}
+  "ocaml" {>= "5.2.0"}
   "astring" {>= "0.8.5"}
   "base64" {>= "3.4.0"}
   "cmdliner" {>= "1.1.0"}

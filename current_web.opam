@@ -41,10 +41,10 @@ homepage: "https://github.com/ocurrent/ocurrent"
 doc: "https://ocurrent.github.io/ocurrent/"
 bug-reports: "https://github.com/ocurrent/ocurrent/issues"
 depends: [
-  "dune" {>= "3.3"}
+  "dune" {>= "3.16"}
   "crunch" {build & >= "3.3.0"}
   "current" {= version}
-  "ocaml" {>= "4.12.0"}
+  "ocaml" {>= "5.2.0"}
   "ansi" {>= "0.5.0"}
   "astring" {>= "0.8.5"}
   "base64"

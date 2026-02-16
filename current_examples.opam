@@ -41,7 +41,7 @@ homepage: "https://github.com/ocurrent/ocurrent"
 doc: "https://ocurrent.github.io/ocurrent/"
 bug-reports: "https://github.com/ocurrent/ocurrent/issues"
 depends: [
-  "dune" {>= "3.3"}
+  "dune" {>= "3.16"}
   "current" {= version}
   "current_docker" {= version}
   "current_git" {= version}
@@ -50,7 +50,7 @@ depends: [
   "current_rpc" {= version}
   "current_web" {= version}
   "current_ssh" {= version}
-  "ocaml" {>= "4.12.0"}
+  "ocaml" {>= "5.2.0"}
   "capnp-rpc" {>= "1.2.3"}
   "capnp-rpc-lwt" {>= "1.2.3"}
   "capnp-rpc-net" {>= "1.2.3"}

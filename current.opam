@@ -46,19 +46,21 @@ homepage: "https://github.com/ocurrent/ocurrent"
 doc: "https://ocurrent.github.io/ocurrent/"
 bug-reports: "https://github.com/ocurrent/ocurrent/issues"
 depends: [
-  "dune" {>= "3.3"}
-  "ocaml" {>= "4.12.0"}
+  "dune" {>= "3.16"}
+  "ocaml" {>= "5.2.0"}
   "astring" {>= "0.8.5"}
   "bos"
   "cmdliner" {>= "1.1.0"}
-  "conf-libev" {os != "win32"}
   "current_incr" {>= "0.6.1"}
   "duration"
+  "eio" {>= "1.2"}
+  "eio_main"
   "fmt" {>= "0.8.9"}
   "fpath" {>= "0.7.3"}
   "logs" {>= "0.7.0"}
   "lwt" {>= "5.7"}
   "lwt-dllist"
+  "lwt_eio" {>= "0.5"}
   "ppx_deriving"
   "prometheus"
   "re" {>= "1.9.0"}

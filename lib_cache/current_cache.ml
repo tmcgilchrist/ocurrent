@@ -1,5 +1,3 @@
-open Lwt.Infix
-
 module Job = Current.Job
 
 module Metrics = struct
@@ -86,53 +84,23 @@ module Generic(Op : S.GENERIC) = struct
 
     type t = {
       key : Op.Key.t;
-      mutable build_number : int64;         (* Number of recorded (incl failed) builds with this key. *)
-      mutable ref_count : int;              (* The number of watchers waiting for the result (for auto-cancel). *)
-      mutable last_set : Current.Engine.Step.t; (* Last evaluation step setting this instance. *)
-      mutable job_id : Current.job_id option; (* Current or last log *)
-      mutable current : string option;      (* The current digest value, if known. *)
-      mutable desired : Value.t;            (* The value we want. *)
-      mutable ctx : Op.t;                   (* The context for [desired]. *)
+      mutable build_number : int64;
+      mutable ref_count : int;
+      mutable last_set : Current.Engine.Step.t;
+      mutable job_id : Current.job_id option;
+      mutable current : string option;
+      mutable desired : Value.t;
+      mutable ctx : Op.t;
       mutable op : [
-        | `Active of op * latched           (* The currently-running operation. *)
+        | `Active of op * latched
         | `Finished of (Op.Outcome.t, [`Msg of string]) result
-        | `Retry of latched                 (* Need to try again. *)
+        | `Retry of latched
       ];
-      mutable mtime : float;                (* Time last operation completed (if finished or error). *)
-      mutable expires : (float * (unit -> unit)) option;  (* Time and cancel function. *)
-      notify : unit Current_incr.var;       (* Async thread sets this to update results. *)
-      release : unit -> unit;               (* Remove [t] from cache (call when inactive and ref-count = 0). *)
+      mutable mtime : float;
+      mutable expires : (float * (unit -> unit)) option;
+      notify : unit Current_incr.var;
+      release : unit -> unit;
     }
-
-    (* State model:
-
-       The first time a key is used, a new instance is created in the Retry state.
-       Whenever an instance is wanted and we are in Retry, we transition to Active
-       and start the Lwt builder process. The only way to leave Active is by the
-       Lwt process finishing.
-
-       While Active, we may flag that the value we are setting is out-of-date,
-       that the user wants to cancel, or that we should cancel because the build
-       is no longer needed. But we still wait for the process to finish,
-       possibly encouraging it using [Job.cancel].
-
-       When an Active job finishes:
-
-       - If it was auto-cancelled then we discard the result and return to Retry.
-       - Otherwise we store the result on disk.
-       - If we need to rebuild (because the user asked for another value during the build)
-         then we return to Retry.
-       - Otherwise, we move to Finished or Error, depending on whether the operation succeeded.
-
-       In Finished or Error, the user can trigger a rebuild, moving us back to Retry.
-       Also, if the user sets a different value then we move to Retry.
-
-       The user can only ask to cancel while we are Active. They can only ask to Rebuild
-       when Finished or Error.
-
-       If we reach the scheduled time for a rebuild while in Finished or Error then
-       we also move to Retry, but we also continue reporting the previous result
-       while rebuilding. *)
 
     let pp_op f (k, v) = Op.pp f (k, Value.value v)
     let pp_desired f t = pp_op f (t.key, t.desired)
@@ -153,7 +121,6 @@ module Generic(Op : S.GENERIC) = struct
             pp_op (t.key, op.value)
             pp_desired t
 
-    (* Caller needs to notify about the change, if needed. *)
     let invalidate t =
       match t.op with
       | `Retry _ ->
@@ -165,42 +132,29 @@ module Generic(Op : S.GENERIC) = struct
       Current_incr.change t.notify () ~eq:(fun _ _ -> false);
       Current.Engine.update ()
 
-    (* If [t] isn't in (or moving to) the desired state, start a thread to do that,
-       unless we already tried that and failed. Only call this if the instance is currently
-       wanted. If called from an async thread, you must call [notify] afterwards too. *)
     let rec maybe_start ~config t =
       assert (t.ref_count > 0);
       match t.op with
-      | `Finished (Error _) -> () (* Wait for error to be cleared. *)
-      | `Active _ when not Op.auto_cancel ->
-        (* Already running something and we don't auto-cancel.
-           When the stale job completes, we'll get called again. *)
-        ()
-      | `Active (op, _) when Value.equal t.desired op.value ->
-        (* We're already working to set the desired value. Just keep going. *)
-        ()
+      | `Finished (Error _) -> ()
+      | `Active _ when not Op.auto_cancel -> ()
+      | `Active (op, _) when Value.equal t.desired op.value -> ()
       | `Active (op, _) ->
         assert Op.auto_cancel;
         Log.info (fun f -> f "Auto-cancelling %a" pp_op (t.key, op.value));
         op.autocancelled <- true;
-        (* Cancel existing job. When that finishes, we'll get called again. *)
         Job.cancel op.job "Auto-cancelling job because it is no longer needed"
       | `Retry latched ->
         publish ~latched ~config t
       | `Finished outcome ->
         match t.current with
-        | Some current when current = Value.digest t.desired -> () (* Already the desired value. *)
+        | Some current when current = Value.digest t.desired -> ()
         | _ ->
-          (* Either we don't know the current state, or we know we want something different.
-             We're not already running, and we haven't already failed. Time to publish! *)
           let latched = if Op.latched then Some outcome else None in
           publish ~latched ~config t
     and maybe_restart ~config t =
       maybe_start ~config t;
       notify t
     and publish ~latched ~config t =
-      (* Once we start publishing, we don't know the state (it might be better to
-         wait until the job starts before doing this): *)
       t.current <- None;
       let ctx = t.ctx in
       let switch = Current.Switch.create ~label:Op.id () in
@@ -213,125 +167,108 @@ module Generic(Op : S.GENERIC) = struct
       t.op <- `Active (op, latched);
       let pp_op f = pp_op f (t.key, op.value) in
       Job.log job "New job: %t" pp_op;
-      Lwt.async
-        (fun () ->
-           Job.start_time job >>= fun _ ->
-           Lwt.pause () >|= fun () ->        (* Ensure we're outside any propagate *)
-           notify t
-        );
+      Current.Eio_env.fork_background (fun () ->
+        ignore (Eio.Promise.await (Job.start_time job) : float);
+        Eio.Fiber.yield ();
+        notify t
+      );
       let key_digest = Op.Key.digest t.key in
       Hashtbl.add key_of_job_id job_id (Op.id, key_digest);
       Hashtbl.add job_id_of_key (Op.id, key_digest) job_id;
-      Lwt.async
-        (fun () ->
-           Lwt.finalize
-             (fun () ->
-                Lwt.catch
-                  (fun () -> Op.run ctx job t.key (Value.value op.value))
-                  (fun ex -> Lwt.return (Error (`Msg (Printexc.to_string ex))))
-                >>= fun outcome ->
-                Lwt.pause () >|= fun () ->        (* Ensure we're outside any propagate *)
-                let end_time = Unix.gmtime @@ !Job.timestamp () in
-                if op.autocancelled then (
-                  t.op <- `Retry latched;
-                  invalidate t
+      Current.Eio_env.fork_background (fun () ->
+        Fun.protect
+          (fun () ->
+            let outcome =
+              try Op.run ctx job t.key (Value.value op.value)
+              with ex -> Error (`Msg (Printexc.to_string ex))
+            in
+            let end_time = Unix.gmtime @@ !Job.timestamp () in
+            if op.autocancelled then (
+              t.op <- `Retry latched;
+              invalidate t
+            ) else (
+              let running =
+                if Eio.Promise.is_resolved (Job.start_time job) then
+                  Some (Unix.gmtime (Eio.Promise.await (Job.start_time job)))
+                else if Stdlib.Result.is_ok outcome then
+                  Fmt.failwith "Job.start not called!"
+                else
+                  None
+              in
+              let outcome =
+                match Current.Job.cancelled_state op.job, outcome with
+                | Error (`Msg msg), _ ->
+                  Job.log job "%s" msg;
+                  Error (`Msg "Cancelled")
+                | Ok (), Ok _ -> Job.log job "Job succeeded"; outcome
+                | Ok (), Error (`Msg m) ->
+                  Job.log job "Job failed: %s" m;
+                  match Current.Log_matcher.analyse_job job with
+                  | None -> outcome
+                  | Some e -> Error (`Msg e)
+              in
+              t.mtime <- !Job.timestamp ();
+              let job_id = Job.id job in
+              Db.record ~op:Op.id ~job_id
+                ~key:key_digest
+                ~value:(Value.digest op.value)
+                ~ready ~running ~finished:end_time
+                ~build:t.build_number
+                (Stdlib.Result.map Op.Outcome.marshal outcome);
+              t.build_number <- Int64.succ t.build_number;
+              match outcome with
+              | Ok outcome ->
+                t.current <- Some (Value.digest op.value);
+                t.op <- `Finished (Ok outcome);
+              | Error e ->
+                if Value.equal op.value t.desired then (
+                  t.op <- `Finished (Error e)
                 ) else (
-                  (* Record the result *)
-                  let running =
-                    match Lwt.state (Job.start_time job) with
-                    | Lwt.Return x -> Some (Unix.gmtime x)
-                    | Lwt.Sleep when Stdlib.Result.is_ok outcome -> Fmt.failwith "Job.start not called!";
-                    | _ -> None
-                  in
-                  let outcome =
-                    match Current.Job.cancelled_state op.job, outcome with
-                    | Error (`Msg msg), _ ->
-                      Job.log job "%s" msg;
-                      Error (`Msg "Cancelled")
-                    | Ok (), Ok _ -> Job.log job "Job succeeded"; outcome
-                    | Ok (), Error (`Msg m) ->
-                      Job.log job "Job failed: %s" m;
-                      match Current.Log_matcher.analyse_job job with
-                      | None -> outcome
-                      | Some e -> Error (`Msg e)
-                  in
-                  t.mtime <- !Job.timestamp ();
-                  let job_id = Job.id job in
-                  Db.record ~op:Op.id ~job_id
-                    ~key:key_digest
-                    ~value:(Value.digest op.value)
-                    ~ready ~running ~finished:end_time
-                    ~build:t.build_number
-                    (Stdlib.Result.map Op.Outcome.marshal outcome);
-                  t.build_number <- Int64.succ t.build_number;
-                  match outcome with
-                  | Ok outcome ->
-                    t.current <- Some (Value.digest op.value);
-                    t.op <- `Finished (Ok outcome);
-                  | Error e ->
-                    if Value.equal op.value t.desired then (
-                      t.op <- `Finished (Error e)
-                    ) else (
-                      (* It failed, but we have a new value to set: ignore the stale error. *)
-                      t.op <- `Retry None;
-                      invalidate t
-                    )
+                  t.op <- `Retry None;
+                  invalidate t
                 )
-             )
-             (fun () ->
-                Hashtbl.remove key_of_job_id (Job.id job);
-                Hashtbl.remove job_id_of_key (Op.id, key_digest);
-                Current.Switch.turn_off switch >|= fun () ->
-                (* While we were working, we might have decided we wanted something else.
-                   If so, start that now. *)
-                if t.ref_count > 0 then maybe_restart ~config t
-                else t.release ()
-             )
-        )
+            )
+          )
+          ~finally:(fun () ->
+            Hashtbl.remove key_of_job_id (Job.id job);
+            Hashtbl.remove job_id_of_key (Op.id, key_digest);
+            Current.Switch.turn_off switch;
+            if t.ref_count > 0 then maybe_restart ~config t
+            else t.release ()
+          )
+      )
 
     let limit_expires t time =
       let set () =
         let remaining_time = time -. !Job.timestamp () in
-        let sleep_thread = if remaining_time > 0.0 then !Job.sleep remaining_time else Lwt.return_unit in
         let cancelled = ref false in
-        Lwt.async
-          (fun () ->
-             Lwt.try_bind
-               (fun () -> sleep_thread)
-               (fun () ->
-                  Lwt.pause () >|= fun () ->        (* Ensure we're outside any propagate *)
-                  if not !cancelled then (
-                    t.expires <- None;
-                    Log.info (fun f -> f "Result for %a has expired" pp_desired t);
-                    let latched =
-                      match t.op with
-                      | `Finished x -> Some x
-                      | `Retry x -> x
-                      | _ -> None
-                    in
-                    t.op <- `Retry latched;
-                    t.current <- None;
-                    match Current_incr.observe Current.Config.now with
-                    | Some config -> maybe_restart ~config t
-                    | None -> Log.warn (fun f -> f "Can't trigger restart as config is now None (shutting down?)")
-                  )
-               )
-               (function
-                 | Lwt.Canceled ->
-                   Lwt.return_unit
-                 | ex ->
-                   Log.err (fun f -> f "Expiry thread failed: %a" Fmt.exn ex);
-                   Lwt.return_unit
-               );
-          );
-        let cancel () =
-          Lwt.cancel sleep_thread;
-          cancelled := true
-        in
+        Current.Eio_env.fork_background (fun () ->
+          (try
+            if remaining_time > 0.0 then !Job.sleep remaining_time;
+            Eio.Fiber.yield ();
+            if not !cancelled then (
+              t.expires <- None;
+              Log.info (fun f -> f "Result for %a has expired" pp_desired t);
+              let latched =
+                match t.op with
+                | `Finished x -> Some x
+                | `Retry x -> x
+                | _ -> None
+              in
+              t.op <- `Retry latched;
+              t.current <- None;
+              match Current_incr.observe Current.Config.now with
+              | Some config -> maybe_restart ~config t
+              | None -> Log.warn (fun f -> f "Can't trigger restart as config is now None (shutting down?)")
+            )
+          with ex ->
+            Log.err (fun f -> f "Expiry thread failed: %a" Fmt.exn ex))
+        );
+        let cancel () = cancelled := true in
         t.expires <- Some (time, cancel)
       in
       match t.expires with
-      | Some (prev, _) when prev <= time -> ()            (* Already expiring by [time] *)
+      | Some (prev, _) when prev <= time -> ()
       | Some (_, cancel) -> cancel (); set ()
       | None -> set ()
 
@@ -340,7 +277,6 @@ module Generic(Op : S.GENERIC) = struct
       | Some (_, cancel) -> cancel (); t.expires <- None
       | None -> ()
 
-    (* Create a new in-memory instance, initialising it from the database. *)
     let load ~release ctx key desired =
       let step_id = Current.Engine.Step.now () in
       let current, job_id, op, mtime, build_number =
@@ -349,7 +285,6 @@ module Generic(Op : S.GENERIC) = struct
           let current, op = match outcome with
             | _ when rebuild -> None, `Retry None
             | Error e when value <> Value.digest desired ->
-              (* The saved state was an error, but the desired value has changed, so clear it. *)
               let latched = if Op.latched then Some (Error e) else None in
               Some value, `Retry latched
             | outcome ->
@@ -366,8 +301,6 @@ module Generic(Op : S.GENERIC) = struct
       { key; current; desired; ctx; op; job_id; last_set = step_id;
         ref_count = 0; release; mtime; build_number; notify; expires = None }
 
-    (* Register the actions for a resolved (non-active) instance.
-       Report it as changed when a rebuild is requested (manually or via the schedule). *)
     let register_resolved t ~schedule ~config =
       let key = t.key in
       match t.job_id with
@@ -427,7 +360,6 @@ module Generic(Op : S.GENERIC) = struct
         t.ctx <- ctx;
         if changed then (
           t.desired <- value;
-          (* Clear any error when the desired value changes: *)
           match Op.latched, t.op with
           | _, (`Active _ | `Finished (Ok _)) -> ()
           | true, `Retry _ -> ()
@@ -439,7 +371,6 @@ module Generic(Op : S.GENERIC) = struct
     let run ~config ~schedule t =
       t.ref_count <- t.ref_count + 1;
       Current.Engine.on_disable (fun () ->
-          (* This is called at the end of a propagation if we're no longer needed. *)
           t.ref_count <- t.ref_count - 1;
           if t.ref_count = 0 then (
             match t.op with
@@ -451,16 +382,12 @@ module Generic(Op : S.GENERIC) = struct
                 op.autocancelled <- true;
                 Job.cancel op.job "Auto-cancelling job because it is no longer needed"
               )
-              (* Will release later when job finishes, if still unneeded. *)
           )
         );
-      (* Ensure a build is in progress if we need one: *)
       maybe_start ~config t;
-      (* Read from [t.notify] so that we re-evaluate the following when something changes. *)
       Current_incr.read (Current_incr.of_var t.notify) @@ fun () ->
       Prometheus.Counter.inc_one Metrics.evaluations_total;
       register_actions ~config ~schedule t;
-      (* Return the current state: *)
       let v, update =
         match t.op with
         | `Finished x -> (x :> Op.Outcome.t Current_term.Output.t), None
@@ -469,7 +396,7 @@ module Generic(Op : S.GENERIC) = struct
         | `Active (op, latched) ->
           let a =
             let started = Job.start_time op.job in
-            if Lwt.state started = Lwt.Sleep then
+            if not (Eio.Promise.is_resolved started) then
               if Job.is_waiting_for_confirmation op.job then
                 `Waiting_for_confirmation
               else
@@ -487,16 +414,14 @@ module Generic(Op : S.GENERIC) = struct
 
   module Instances = Map.Make(String)
 
-  (* The in-memory cache. *)
   let instances : Instance.t Instances.t ref = ref Instances.empty
 
-  (* Caller needs to notify about the change, if needed. *)
   let invalidate key =
     let key = Op.Key.digest key in
     match Instances.find_opt key !instances with
     | Some i ->
       i.op <- `Retry None;
-      Instance.invalidate i     (* (also invalidates the database) *)
+      Instance.invalidate i
     | None ->
       Db.invalidate ~op:Op.id key
 
@@ -508,16 +433,12 @@ module Generic(Op : S.GENERIC) = struct
         Log.debug (fun f -> f "set: %a" Op.pp (key, value));
         let key_digest = Op.Key.digest key in
         let value = Value.v value in
-        (* Ensure the instance exists and has [i.desired = value]: *)
         let i =
           match Instances.find_opt key_digest !instances with
           | Some i ->
-            (* Instance already exists in the memory cache. Update it if needed. *)
             Instance.update ~ctx i ~value;
             i
           | None ->
-            (* Not in memory cache. Restore from disk if available, or create a new instance if not.
-               Either way, [i.desired] is set to [value]. *)
             let release () =
               assert (Instances.mem key_digest !instances);
               instances := Instances.remove key_digest !instances;
@@ -583,7 +504,7 @@ module S = S
 module Db = struct
   include Db
 
-  let key ~job_id = 
+  let key ~job_id =
     lookup_job_id job_id |> Option.map snd
 
   let history ~limit ~job_id =

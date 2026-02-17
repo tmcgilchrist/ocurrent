@@ -1,5 +1,3 @@
-open Lwt.Infix
-
 module Metrics = struct
   open Prometheus
 
@@ -32,75 +30,93 @@ end
 
 type priority = [ `High | `Low ]
 
+(* Pool.get returns a (blocking_acquire, cancel) pair.
+   blocking_acquire blocks the fiber until the resource is ready.
+   cancel aborts the request if still pending.
+   This split allows registering cancel hooks before blocking. *)
 type 'a t = {
   name : string;
-  get : priority:priority -> switch:Switch.t -> 'a Lwt.t * (unit -> unit Lwt.t);
+  get : priority:priority -> switch:Switch.t -> (unit -> 'a) * (unit -> unit);
 }
 
 module Local = struct
+  type waiter = {
+    resolver : [`Use | `Cancel] Eio.Promise.u;
+    mutable cancelled : bool;
+  }
+
   type t = {
     label : string;
     mutable used : int;
     capacity : int;
-    queue_low : [`Use | `Cancel] Lwt.u Lwt_dllist.t;
-    queue_high : [`Use | `Cancel] Lwt.u Lwt_dllist.t;
+    queue_low : waiter Queue.t;
+    queue_high : waiter Queue.t;
   }
+
+  let rec take_next q =
+    match Queue.peek_opt q with
+    | None -> None
+    | Some w ->
+      ignore (Queue.pop q);
+      if w.cancelled then take_next q
+      else Some w
 
   let check t =
     if t.used < t.capacity then (
       let next =
-        match Lwt_dllist.take_opt_l t.queue_high with
-        | None -> Lwt_dllist.take_opt_l t.queue_low
+        match take_next t.queue_high with
+        | None -> take_next t.queue_low
         | Some _ as x -> x
       in
       next |> Option.iter @@ fun waiter ->
       t.used <- t.used + 1;
-      Lwt.wakeup_later waiter `Use
+      Eio.Promise.resolve waiter.resolver `Use
     )
 
   let get t ~priority ~switch =
-    let ready, set_ready = Lwt.wait () in
+    let ready, resolver = Eio.Promise.create () in
     let queue =
       match priority with
       | `High -> t.queue_high
       | `Low -> t.queue_low
     in
-    let node = Lwt_dllist.add_r set_ready queue in
+    let waiter = { resolver; cancelled = false } in
+    Queue.push waiter queue;
     let cancel () =
-        Lwt_dllist.remove node;
-        if Lwt.is_sleeping ready then Lwt.wakeup_later set_ready `Cancel;
-        Lwt.return_unit
+      waiter.cancelled <- true;
+      if not (Eio.Promise.is_resolved ready) then
+        Eio.Promise.resolve resolver `Cancel
     in
     check t;
     let start_wait = Unix.gettimeofday () in
     Prometheus.Gauge.inc_one (Metrics.qlen t.label);
-    let th =
-      Switch.add_hook_or_exec switch cancel >>= fun () ->
-      ready >|= fun ready ->
+    Switch.add_hook_or_exec switch cancel;
+    (* Return a blocking acquire function and a cancel function *)
+    let acquire () =
+      let result = Eio.Promise.await ready in
       Prometheus.Gauge.dec_one (Metrics.qlen t.label);
-      match ready with
+      match result with
       | `Cancel -> Fmt.failwith "Cancelled waiting for resource from pool %S" t.label
       | `Use ->
         let stop_wait = Unix.gettimeofday () in
         Prometheus.Summary.observe (Metrics.wait_time t.label) (stop_wait -. start_wait);
         Prometheus.Gauge.inc_one (Metrics.resources_in_use t.label);
-        Switch.add_hook_or_fail switch (fun _reason ->
+        Switch.add_hook_or_fail switch (fun () ->
             assert (t.used > 0);
             Prometheus.Gauge.dec_one (Metrics.resources_in_use t.label);
             t.used <- t.used - 1;
             let release_time = Unix.gettimeofday () in
             Prometheus.Summary.observe (Metrics.use_time t.label) (release_time -. stop_wait);
-            check t;
-            Lwt.return_unit
+            check t
           )
     in
-    th, cancel
+    acquire, cancel
 
   let create ~label capacity =
     Prometheus.Gauge.set (Metrics.capacity label) (float_of_int capacity);
     let t = { label; used = 0; capacity;
-      queue_low = Lwt_dllist.create ();
-      queue_high = Lwt_dllist.create ()
+      queue_low = Queue.create ();
+      queue_high = Queue.create ()
     } in
     { name = label; get = get t }
 end

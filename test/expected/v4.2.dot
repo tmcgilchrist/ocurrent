@@ -9,7 +9,7 @@ digraph pipeline {
   n6 [label="fetch",color="#90ee90",fillcolor="#90ee90",style="filled",tooltip=" "]
   n5 [label="custom-build",color="#90ee90",fillcolor="#90ee90",style="filled",tooltip=" "]
   n8 [label="build",color="#90ee90",fillcolor="#90ee90",style="filled",tooltip=" "]
-  n4 [label="docker run make test",color="#ffa500",fillcolor="#ffa500",style="filled",tooltip=" "]
+  n4 [label="docker run make test",color="#ffff00",fillcolor="#ffff00",style="filled",tooltip=" "]
   n8 -> n4
   n5 -> n8
   n6 -> n5

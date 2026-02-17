@@ -1,3 +1,3 @@
-(dirs :standard \ var)
+(dirs :standard \ var \ plugins \ lib_web \ lib_rpc \ doc)
 
 (vendored_dirs vendor)

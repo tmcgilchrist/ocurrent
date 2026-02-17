@@ -1,5 +1,3 @@
-open Lwt.Infix
-
 type 'a or_error = ('a, [`Msg of string]) result
 
 module Config = Config
@@ -51,11 +49,6 @@ end
 type 'a term = 'a t
 
 module Engine = struct
-  (* Active jobs are ones which are referenced by the active pipeline.
-     These are the only ones which can have actions attached.
-     There are a list of actions objects for each job because the same job may
-     appear multiple times in a pipeline. We only use the head object at any
-     one time, but we need to cope with that disappearing. *)
   let active_jobs : actions list Job.Map.t ref = ref Job.Map.empty
 
   module Step = struct
@@ -74,18 +67,12 @@ module Engine = struct
   }
 
   type t = {
-    thread : 'a. 'a Lwt.t;
+    finished : exn option Eio.Promise.t;
     last_result : results ref;
     pipeline : unit term Lazy.t;
     config : Config.t;
   }
 
-  (* Functions to call at end-of-propagate.
-     When an incremental calculation that performed some side-effect (e.g.
-     incrementing a ref-counter) needs to be re-done, we add the compensating
-     operation here. We run them only once the propagation is complete so that
-     if the replacement computation also increments the ref-counter then we
-     won't destroy the job just to recreate it immediately. *)
   let release_queue = Queue.create ()
 
   let rec flush_release_queue () =
@@ -95,72 +82,80 @@ module Engine = struct
       fn ();
       flush_release_queue ()
 
-  let propagate = Lwt_condition.create ()
+  (* Promise-based update signalling.
+     update() resolves the current promise and creates a fresh one.
+     The engine loop awaits the promise to detect changes. *)
+  let next_promise, next_resolver =
+    let p, u = Eio.Promise.create () in
+    ref p, ref u
 
   let update () =
-    Lwt_condition.broadcast propagate ()
+    let r = !next_resolver in
+    let p, u = Eio.Promise.create () in
+    next_promise := p;
+    next_resolver := u;
+    Eio.Promise.resolve r ()
 
   let booting = {
     value = Error (`Active `Running);
     jobs = Job.Map.empty;
   }
 
-  let default_trace ~next:_ _ =
-    Lwt.return_unit
+  let default_trace ~next:(_ : unit Eio.Promise.t) _ = ()
 
   let pipeline t = Lazy.force t.pipeline
 
   let create ?(config=Config.default) ?(trace=default_trace) f =
     let last_result = ref booting in
-    let rec aux outcome =
-      let next = Lwt_condition.wait propagate in
-      Log.debug (fun f -> f "Evaluating...");
-      let t0 = Unix.gettimeofday () in
-      Current_incr.propagate ();
-      let t1 = Unix.gettimeofday () in
-      Prometheus.Summary.observe Metrics.evaluation_time_seconds (t1 -. t0);
-      (* Release all the old resources, now we've had a chance to create any replacements. *)
-      flush_release_queue ();
-      let r = Current_incr.observe outcome in
-      if not (Current_term.Output.equal Unit.equal r !last_result.value) then
-        Log.info (fun f -> f "Result: %a" Current_term.(Output.pp Fmt.(any "()")) r);
-      last_result := {
-        value = r;
-        jobs = Job.Map.map List.hd !active_jobs;
-      };
-      trace ~next !last_result >>= fun () ->
-      Log.debug (fun f -> f "Waiting for an external event...");
-      next >>= fun () ->
-      Lwt.pause () >>= fun () ->
-      Step.advance ();
-      aux outcome
-    in
     let pipeline = lazy (f ()) in
-    let thread =
-      (* The pause lets us start the web-server before the first evaluation,
-         and also frees us from handling an initial exception specially. *)
-      Lwt.pause () >>= fun () ->
-      if Current_incr.observe Config.now <> None then
-        failwith "Engine is already running (Config.now already set)!";
-      Current_incr.change Config.active_config (Some config);
-      Lwt.finalize
-        (fun () ->
-           Lwt.catch
-             (fun () ->
-                aux (Executor.run (Lazy.force pipeline))
-             )
-             (fun ex ->
-                if ex = Exit then (
-                  (* Clean up, for unit-tests *)
-                  Current_incr.propagate ();
-                  flush_release_queue ();
-                );
-                Lwt.reraise ex
-             )
-        )
-        (fun () -> Current_incr.change Config.active_config None; Lwt.return_unit)
-    in
-    { thread; last_result; config; pipeline }
+    let finished, set_finished = Eio.Promise.create () in
+    Eio_env.fork_background (fun () ->
+      let result =
+        try
+          (* Yield to let caller finish setup before first evaluation *)
+          Eio.Fiber.yield ();
+          if Current_incr.observe Config.now <> None then
+            failwith "Engine is already running (Config.now already set)!";
+          Current_incr.change Config.active_config (Some config);
+          Fun.protect
+            ~finally:(fun () -> Current_incr.change Config.active_config None)
+            (fun () ->
+              let outcome = Executor.run (Lazy.force pipeline) in
+              let rec aux () =
+                let next = !next_promise in
+                Log.debug (fun f -> f "Evaluating...");
+                let t0 = Unix.gettimeofday () in
+                Current_incr.propagate ();
+                let t1 = Unix.gettimeofday () in
+                Prometheus.Summary.observe Metrics.evaluation_time_seconds (t1 -. t0);
+                flush_release_queue ();
+                let r = Current_incr.observe outcome in
+                if not (Current_term.Output.equal Unit.equal r !last_result.value) then
+                  Log.info (fun f -> f "Result: %a" Current_term.(Output.pp Fmt.(any "()")) r);
+                last_result := {
+                  value = r;
+                  jobs = Job.Map.map List.hd !active_jobs;
+                };
+                trace ~next !last_result;
+                Log.debug (fun f -> f "Waiting for an external event...");
+                Eio.Promise.await next;
+                Eio.Fiber.yield ();
+                Step.advance ();
+                aux ()
+              in
+              aux ()
+            )
+        with
+        | Exit ->
+          Current_incr.propagate ();
+          flush_release_queue ();
+          Some Exit
+        | ex ->
+          Some ex
+      in
+      Eio.Promise.resolve set_finished result
+    );
+    { finished; last_result; config; pipeline }
 
   let on_disable fn =
     Current_incr.on_release @@ fun () ->
@@ -172,10 +167,12 @@ module Engine = struct
 
   let config t = t.config
 
-  let thread t = t.thread
+  let thread t =
+    match Eio.Promise.await t.finished with
+    | None -> ()
+    | Some ex -> raise ex
 
   let update_metrics _t =
-    (*  { Current_term.S.ok; ready; running; failed; blocked } = Analysis.stats (pipeline t) in *)
     let { Current_term.S.ok; waiting_for_confirmation; ready; running; failed; blocked } = Analysis.quick_stat () in
     Prometheus.Gauge.set (Metrics.pipeline_stage_total "ok") (float_of_int ok);
     Prometheus.Gauge.set (Metrics.pipeline_stage_total "waiting_for_confirmation") (float_of_int waiting_for_confirmation);
@@ -215,48 +212,44 @@ end
 
 module Monitor = struct
   type 'a t = {
-    read : unit -> 'a or_error Lwt.t;
-    watch : (unit -> unit) -> (unit -> unit Lwt.t) Lwt.t;
+    read : unit -> 'a or_error;
+    watch : (unit -> unit) -> (unit -> unit);
     pp : Format.formatter -> unit;
     value : 'a Current_term.Output.t Current_incr.var;
-    reading : bool Current_incr.var;      (* Is a read operation in progress? *)
-    mutable ref_count : int;              (* Number of terms using this monitor *)
-    mutable need_refresh : bool;          (* Update detected after current read started *)
-    mutable active : bool;                (* Monitor thread is running *)
-    cond : unit Lwt_condition.t;          (* Maybe time to leave the "wait" state *)
+    reading : bool Current_incr.var;
+    mutable ref_count : int;
+    mutable need_refresh : bool;
+    mutable active : bool;
+    cond : Eio.Condition.t;
   }
 
   let catch t fn =
-    Lwt.catch fn
-      (fun ex ->
-         Log.warn (fun f -> f "Uncaught exception in monitor %t: %a" t.pp Fmt.exn ex);
-         Lwt_result.fail (`Msg (Printexc.to_string ex))
-      )
+    try fn ()
+    with ex ->
+      Log.warn (fun f -> f "Uncaught exception in monitor %t: %a" t.pp Fmt.exn ex);
+      Error (`Msg (Printexc.to_string ex))
 
   let refresh t () =
     t.need_refresh <- true;
-    Lwt_condition.broadcast t.cond ()
+    Eio.Condition.broadcast t.cond
 
   let rec enable t =
-    t.watch (refresh t) >>= fun unwatch ->
+    let unwatch = t.watch (refresh t) in
     if t.ref_count = 0 then disable ~unwatch t
     else get_value t ~unwatch
   and disable ~unwatch t =
-    unwatch () >>= fun () ->
+    unwatch ();
     if t.ref_count > 0 then enable t
     else (
       assert t.active;
       t.active <- false;
-      (* Clear the saved value, so that if we get activated again then we don't
-         start by serving up the previous value, which could be quite stale by then. *)
-      Current_incr.change t.value @@ Error (`Active `Running);
-      Lwt.return `Finished
+      Current_incr.change t.value @@ Error (`Active `Running)
     )
   and get_value ~unwatch t =
     t.need_refresh <- false;
     Current_incr.change t.reading true;
     Engine.update ();
-    catch t t.read >>= fun v ->
+    let v = catch t (fun () -> t.read ()) in
     Current_incr.change t.reading false;
     Current_incr.change t.value @@ (v :> _ Current_term.Output.t);
     Engine.update ();
@@ -264,7 +257,10 @@ module Monitor = struct
   and wait ~unwatch t =
     if t.ref_count = 0 then disable ~unwatch t
     else if t.need_refresh then get_value ~unwatch t
-    else Lwt_condition.wait t.cond >>= fun () -> wait ~unwatch t
+    else (
+      Eio.Condition.await_no_mutex t.cond;
+      wait ~unwatch t
+    )
 
   let get t =
     Current_incr.of_cc begin
@@ -272,16 +268,16 @@ module Monitor = struct
       Engine.on_disable (fun () ->
           assert (t.ref_count > 0);
           t.ref_count <- t.ref_count - 1;
-          if t.ref_count = 0 then Lwt_condition.broadcast t.cond ()
+          if t.ref_count = 0 then Eio.Condition.broadcast t.cond
         );
       if not t.active then (
         t.active <- true;
-        Lwt.async (fun () ->
-            (* [pause] to ensure we're outside of any existing propagate here. *)
-            Lwt.pause () >>= fun () ->
-            enable t >|= fun `Finished -> ()
+        Eio_env.fork_background (fun () ->
+            (* Yield to ensure we're outside of any existing propagate here. *)
+            Eio.Fiber.yield ();
+            enable t
           )
-      );  (* (else the previous thread will check [ref_count] before exiting) *)
+      );
       Current_incr.read (Current_incr.of_var t.value) @@ fun value ->
       Current_incr.read (Current_incr.of_var t.reading) @@ fun reading ->
       let update = if reading then Some `Running else None in
@@ -290,7 +286,7 @@ module Monitor = struct
     end
 
   let create ~read ~watch ~pp =
-    let cond = Lwt_condition.create () in
+    let cond = Eio.Condition.create () in
     {
       ref_count = 0;
       active = false;
@@ -329,6 +325,7 @@ end
 let state_dir = Disk_store.state_dir
 
 module Db = Db
+module Eio_env = Eio_env
 module Process = Process
 module Switch = Switch
 module Pool = Pool

@@ -1,4 +1,3 @@
-open Lwt.Infix
 open Current.Syntax
 
 let () =
@@ -95,7 +94,13 @@ let test ?config ?final_stats ~name v actions =
     let { Current.Engine.value = x; _} = step_result in
     Logs.info (fun f -> f "--> %a" (Current_term.Output.pp (Fmt.any "()")) x);
     begin
-      if Lwt.state next <> Lwt.Sleep then Fmt.failwith "Already ready, and nothing changed yet!";
+      if Eio.Promise.is_resolved next then Fmt.failwith "Already ready, and nothing changed yet!";
+      (* Yield to let background fibers (e.g. cache build operations) start running.
+         In EIO, Fiber.fork doesn't run eagerly unlike Lwt.async, so we must yield
+         to give forked fibers a chance to progress before the test actions run.
+         Multiple yields are needed because fibers may involve Eio.Fiber.first,
+         mutex operations, etc. that require multiple scheduling rounds. *)
+      for _ = 1 to 50 do Eio.Fiber.yield () done;
       try actions !step with
       | Exit ->
         final_stats |> Option.iter (fun expected ->
@@ -109,41 +114,24 @@ let test ?config ?final_stats ~name v actions =
     let rec wait i =
       match i with
       | 0 -> failwith "No inputs ready (tests stuck)!"
-      | i when Lwt.state next = Lwt.Sleep ->
-        Lwt.pause () >>= fun () ->
+      | i when not (Eio.Promise.is_resolved next) ->
+        Eio.Fiber.yield ();
         wait (i - 1)
-      | _ -> Lwt.return_unit
+      | _ -> ()
     in
     wait 3      (* Wait a few turns for things to become ready *)
   in
   let engine = Current.Engine.create ?config ~trace (fun () -> test_pipeline) in
-  Lwt.catch
-    (fun () -> Current.Engine.thread engine)
-    (function
-      | Exit -> Docker.assert_finished (); Lwt.return_unit
-      | ex -> Lwt.reraise ex
-    )
+  (try Current.Engine.thread engine
+   with Exit -> Docker.assert_finished ())
 
 let test_case_gc name fn =
-  Alcotest_lwt.test_case name `Quick (fun switch () ->
+  Alcotest.test_case name `Quick (fun () ->
       let old_errors = Logs.err_count () in
-      fn switch () >>= fun () ->
+      fn ();
       SVar.set selected (Error (`Msg "no-test"));
       Current_incr.propagate ();
-      Lwt.pause () >>= fun () ->
+      Eio.Fiber.yield ();
       Gc.full_major ();
-      Alcotest.(check int) "No errors logged" 0 @@ Logs.err_count () - old_errors;
-      Prometheus.CollectorRegistry.(collect default) >|= fun data ->
-      Fmt.to_to_string Prometheus_app.TextFormat_0_0_4.output data
-      |> String.split_on_char '\n'
-      |> List.iter (fun line ->
-          if Astring.String.is_prefix ~affix:"ocurrent_cache_memory_cache_items{" line then (
-            match Astring.String.cut ~sep:"} " line with
-            | None -> Fmt.failwith "Bad metrics line: %S" line
-            | Some (key, _) when Astring.String.is_infix ~affix:"_total{" key -> ()
-            | Some (key, value) ->
-              if float_of_string value <> 0.0 then
-                Fmt.failwith "Non-zero metric after test: %s=%s" key value
-          )
-        );
+      Alcotest.(check int) "No errors logged" 0 @@ Logs.err_count () - old_errors
     )

@@ -5,7 +5,7 @@
   current.cache
   current.term
   current_incr
+  eio
   fmt
   fpath
-  logs
-  lwt))
+  logs))

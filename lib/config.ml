@@ -1,33 +1,41 @@
-open Lwt.Infix
-
 type t = {
   mutable confirm : Level.t option;
-  level_cond : unit Lwt_condition.t;
+  level_cond : Eio.Condition.t;
+  level_mutex : Eio.Mutex.t;
 }
 
 let set_confirm t level =
   Log.info (fun f -> f "Confirmation threshold is now %a" (Fmt.Dump.option Level.pp) level);
-  t.confirm <- level;
-  Lwt_condition.broadcast t.level_cond ()
+  Eio.Mutex.use_rw ~protect:false t.level_mutex (fun () ->
+    t.confirm <- level;
+    Eio.Condition.broadcast t.level_cond
+  )
 
 let get_confirm t = t.confirm
 
 (* If the level isn't changed manually within [duration], remove limiter. *)
 let slow_start_thread t duration =
-  Lwt.async
+  let result = Eio.Fiber.first
+    (fun () -> !Eio_env.sleep (Duration.to_f duration); `Timeout)
     (fun () ->
-       let changed = Lwt_condition.wait t.level_cond in
-       Lwt.choose [Lwt_unix.sleep (Duration.to_f duration); changed] >|= fun () ->
-       if Lwt.state changed = Lwt.Sleep then (
-         Log.info (fun f -> f "Slow start period over; removing limiter");
-         set_confirm t None;
-       )
+       Eio.Mutex.use_rw ~protect:false t.level_mutex (fun () ->
+         Eio.Condition.await t.level_cond t.level_mutex
+       );
+       `Changed
     )
+  in
+  if result = `Timeout then (
+    Log.info (fun f -> f "Slow start period over; removing limiter");
+    set_confirm t None
+  )
 
 let v ?auto_release ?confirm () =
-  let level_cond = Lwt_condition.create () in
-  let t = { confirm; level_cond } in
-  Option.iter (slow_start_thread t) auto_release;
+  let level_cond = Eio.Condition.create () in
+  let level_mutex = Eio.Mutex.create () in
+  let t = { confirm; level_cond; level_mutex } in
+  Option.iter (fun duration ->
+    Eio_env.fork_background (fun () -> slow_start_thread t duration)
+  ) auto_release;
   t
 
 let default = v ()
@@ -36,13 +44,17 @@ let active_config : t option Current_incr.var = Current_incr.var None
 
 let now = Current_incr.of_var active_config
 
-let rec confirmed l t =
-  match t.confirm with
-  | Some threshold when Level.compare l threshold >= 0 ->
-    Lwt_condition.wait t.level_cond >>= fun () ->
-    confirmed l t
-  | _ ->
-    Lwt.return_unit
+let confirmed l t =
+  Eio.Mutex.use_rw ~protect:false t.level_mutex (fun () ->
+    let needs_confirm () =
+      match t.confirm with
+      | Some threshold when Level.compare l threshold >= 0 -> true
+      | _ -> false
+    in
+    while needs_confirm () do
+      Eio.Condition.await t.level_cond t.level_mutex
+    done
+  )
 
 open Cmdliner
 

@@ -12,10 +12,6 @@
   fmt
   fpath
   logs
-  lwt
-  lwt-dllist
-  lwt.unix
-  lwt_eio
   prometheus
   re
   result

@@ -1,7 +1,4 @@
 open Current.Syntax
-open Lwt.Infix
-
-let ( >>!= ) = Lwt_result.bind
 
 module Metrics = struct
   open Prometheus
@@ -15,9 +12,12 @@ module Metrics = struct
 end
 
 
-let installations_changed_cond = Lwt_condition.create ()    (* Fires when the list should be updated *)
+let installations_changed = ref false
+let installations_changed_cond = Eio.Condition.create ()
 
-let input_installation_webhook () = Lwt_condition.broadcast installations_changed_cond ()
+let input_installation_webhook () =
+  installations_changed := true;
+  Eio.Condition.broadcast installations_changed_cond
 
 let list_installations_endpoint =
   Uri.of_string "https://api.github.com/app/installations"
@@ -57,7 +57,9 @@ type t = {
 
 let webhook_secret t = t.webhook_secret
 
+(* Internal Lwt function — called within Lwt_eio.run_lwt *)
 let http { app_id; key; _ } op uri =
+  let open Lwt.Infix in
   let iat = truncate @@ Unix.gettimeofday () in
   let jwt = Token.encode ~key ~iat ~app_id in
   let headers = Cohttp.Header.init_with "Authorization" ("bearer " ^ jwt) in
@@ -83,7 +85,9 @@ let minute = 60.0
 let get_token app iid =
   let uri = access_tokens_endpoint iid in
   let now = Unix.gettimeofday () in
-  http app post uri >|= fun (_resp, json) ->
+  let (_resp, json) =
+    Lwt_eio.run_lwt (fun () -> http app post uri)
+  in
   let open Yojson.Safe.Util in
   let token = Ok (json |> member "token" |> to_string) in
   (* The token is valid for 60 minutes, so request a new one after 50 minutes. *)
@@ -99,41 +103,45 @@ let next headers =
   |> Option.map (fun link -> link.Cohttp.Link.target)
 
 let get_installations app =
-  Lwt.catch (fun () ->
-     let rec aux uri =
-       http app get uri >>= fun (resp, json) ->
-       let open Yojson.Safe.Util in
-       let installs =
-         json |> to_list |> List.filter_map (fun json ->
-             let id = json |> member "id" |> to_int in
-             let account = json |> member "account" |> member "login" |> to_string in
-             if Allowlist.mem account app.allowlist then (
-               Log.info (fun f -> f "Found installation %d for %S" id account);
-               let repository_selection = json |> member "repository_selection" |> to_string in
-               match repository_selection with
-               | "selected" -> Some (id, account)
-               | "all" ->
-                 Log.warn (fun f -> f "Installation %S has selected all repositories - skipping as probably a mistake" account);
-                 None
-               | x ->
-                 Log.warn (fun f -> f "Installation %S has unknown repository_selection %S - skipping" account x);
-                 None
-             ) else (
-               Log.warn (fun f -> f "Installation %d for %S : account not on allowlist!" id account);
-               None
-             )
-           )
-       in
-       match next (Cohttp.Response.headers resp) with
-       | None -> Lwt_result.return installs
-       | Some target ->
-         aux target >>!= fun next_installs ->
-         Lwt_result.return (installs @ next_installs)
-     in
-     aux list_installations_endpoint
-    ) (fun ex ->
-      Lwt_result.fail (`Msg (Fmt.str "Failed to get GitHub installations: %a" Fmt.exn ex))
-    )
+  try
+    let installs =
+      Lwt_eio.run_lwt (fun () ->
+        let open Lwt.Infix in
+        let rec aux uri =
+          http app get uri >>= fun (resp, json) ->
+          let open Yojson.Safe.Util in
+          let installs =
+            json |> to_list |> List.filter_map (fun json ->
+                let id = json |> member "id" |> to_int in
+                let account = json |> member "account" |> member "login" |> to_string in
+                if Allowlist.mem account app.allowlist then (
+                  Log.info (fun f -> f "Found installation %d for %S" id account);
+                  let repository_selection = json |> member "repository_selection" |> to_string in
+                  match repository_selection with
+                  | "selected" -> Some (id, account)
+                  | "all" ->
+                    Log.warn (fun f -> f "Installation %S has selected all repositories - skipping as probably a mistake" account);
+                    None
+                  | x ->
+                    Log.warn (fun f -> f "Installation %S has unknown repository_selection %S - skipping" account x);
+                    None
+                ) else (
+                  Log.warn (fun f -> f "Installation %d for %S : account not on allowlist!" id account);
+                  None
+                )
+              )
+          in
+          match next (Cohttp.Response.headers resp) with
+          | None -> Lwt.return installs
+          | Some target ->
+            aux target >|= fun next_installs ->
+            installs @ next_installs
+        in
+        aux list_installations_endpoint)
+    in
+    Ok installs
+  with ex ->
+    Error (`Msg (Fmt.str "Failed to get GitHub installations: %a" Fmt.exn ex))
 
 let installation t ~account iid =
   let api = Api.v ~get_token:(fun () -> get_token t iid) ~account:("i-" ^ account) ~app_id:t.app_id ~webhook_secret:t.webhook_secret () in
@@ -145,30 +153,35 @@ let remove_stale_installations new_ids =
   let new_ids = new_ids |> List.map fst |> Int_set.of_list in
   Int_map.filter (fun key _ -> Int_set.mem key new_ids)
 
+let process_installations t =
+  let ids = get_installations t in
+  begin match ids with
+    | Ok ids ->
+      Prometheus.Gauge.set Metrics.installations_total (float_of_int (List.length ids));
+      Installs.update t.installations (fun old_map ->
+          let old_map = match old_map with Ok x -> x | Error _ -> Int_map.empty in
+          (* Merge in new installations. Reuse existing Apis so we don't keep refreshing tokens, etc. *)
+          ids |> ListLabels.fold_left ~init:old_map ~f:(fun acc (iid, account) ->
+              if Int_map.mem iid acc then acc
+              else Int_map.add iid (installation t iid ~account) acc
+            )
+          |> remove_stale_installations ids
+          |> Stdlib.Result.ok
+        );
+    | Error (`Msg m) ->
+      Log.warn (fun f -> f "Failed to update list of installations: %s" m)
+  end
+
 let monitor_installations t () =
-  let rec aux () =
-    let update = Lwt_condition.wait installations_changed_cond in
-    get_installations t >>= fun ids ->
-    begin match ids with
-      | Ok ids ->
-        Prometheus.Gauge.set Metrics.installations_total (float_of_int (List.length ids));
-        Installs.update t.installations (fun old_map ->
-            let old_map = match old_map with Ok x -> x | Error _ -> Int_map.empty in
-            (* Merge in new installations. Reuse existing Apis so we don't keep refreshing tokens, etc. *)
-            ids |> ListLabels.fold_left ~init:old_map ~f:(fun acc (iid, account) ->
-                if Int_map.mem iid acc then acc
-                else Int_map.add iid (installation t iid ~account) acc
-              )
-            |> remove_stale_installations ids
-            |> Stdlib.Result.ok
-          );
-      | Error (`Msg m) ->
-        Log.warn (fun f -> f "Failed to update list of installations: %s" m)
-    end;
-    Lwt_unix.sleep 60.0 >>= fun () ->   (* Wait at least 1m between updates *)
-    update >>= aux
-  in
-  aux ()
+  (* Initial fetch *)
+  installations_changed := true;
+  while true do
+    if not !installations_changed then
+      Eio.Condition.await_no_mutex installations_changed_cond;
+    installations_changed := false;
+    process_installations t;
+    !Current.Job.sleep 60.0   (* Wait at least 1m between updates *)
+  done
 
 let installations t =
   let+ apis = Installs.get t.installations in
@@ -185,7 +198,7 @@ let make_config app_id private_key_file allowlist webhook_secret_file =
     | Ok (`RSA key) ->
       let installations = Installs.create ~name:"installations" (Error (`Active `Running)) in
       let t = { app_id; key; allowlist; installations; webhook_secret } in
-      Lwt.async (monitor_installations t);
+      Current.Eio_env.fork_background (monitor_installations t);
       t
     | Ok _ -> Fmt.failwith "Unsupported private key type" [@@warning "-11"]
 

@@ -10,5 +10,6 @@
   logs
   lwt
   lwt.unix
+  lwt_eio
   uri
   yojson))

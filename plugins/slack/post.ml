@@ -1,5 +1,3 @@
-open Lwt.Infix
-
 type t = Uri.t
 
 let id = "slack-post"
@@ -9,7 +7,9 @@ module Value = Current.String
 module Outcome = Current.Unit
 
 let publish t job _key message =
-  Current.Job.start job ~level:Current.Level.Above_average >>= fun () ->
+  Current.Job.start job ~level:Current.Level.Above_average;
+  Lwt_eio.run_lwt @@ fun () ->
+  let open Lwt.Infix in
   let headers = Cohttp.Header.of_list [
       "Content-type", "application/json";
     ]

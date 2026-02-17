@@ -11,6 +11,7 @@
   current.term
   current_git
   current_web
+  eio
   github-unix
   duration
   ptime
@@ -18,6 +19,7 @@
   logs
   lwt
   lwt.unix
+  lwt_eio
   mirage-crypto
   mirage-crypto-pk
   hex

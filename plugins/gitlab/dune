@@ -12,6 +12,8 @@
   logs
   lwt
   lwt.unix
+  lwt_eio
+  eio
   ptime
   prometheus
   result

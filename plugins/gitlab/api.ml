@@ -1,4 +1,3 @@
-open Lwt.Infix
 open Current.Syntax
 
 (* Limit updates to one at a time for now. *)
@@ -16,7 +15,7 @@ type webhooks_accepted =
 
 let input_webhook (body : webhooks_accepted) =
   let update owner_name = match Hashtbl.find_opt webhook_cond owner_name with
-      | Some cond -> Lwt_condition.broadcast cond ()
+      | Some cond -> Eio.Condition.broadcast cond
       | None -> Log.info (fun f -> f "Got webhook event for %S, but we're not interested in that" owner_name)
   in
   match body with
@@ -169,9 +168,9 @@ module Commit_id = struct
 end
 
 type t = {
-  get_token : unit -> token Lwt.t;
+  get_token : unit -> token;
   webhook_secret : string;  (* Shared secret for validating webhooks from GitLab *)
-  token_lock : Lwt_mutex.t;
+  token_lock : Eio.Mutex.t;
   mutable token : token;
   mutable head_monitors : commit Current.Monitor.t Repo_map.t;
   mutable refs_monitors : refs Current.Monitor.t Repo_map.t;
@@ -191,29 +190,29 @@ let all_refs t = t.all_refs
 let v ~get_token ~webhook_secret () =
   let head_monitors = Repo_map.empty in
   let refs_monitors = Repo_map.empty in
-  let token_lock = Lwt_mutex.create () in
+  let token_lock = Eio.Mutex.create () in
   { get_token; token_lock; token = no_token; head_monitors; refs_monitors; webhook_secret }
 
 let of_oauth ~token ~webhook_secret =
-  let get_token () = Lwt.return { token = Ok token; expiry = None} in
+  let get_token () = { token = Ok token; expiry = None} in
   v ~get_token ~webhook_secret ()
 
 let get_token t =
-  Lwt_mutex.with_lock t.token_lock @@ fun () ->
+  Eio.Mutex.use_rw ~protect:true t.token_lock @@ fun () ->
   let now = Unix.gettimeofday () in
   match t.token with
-  | { token; expiry = None } -> Lwt.return token
-  | { token; expiry = Some expiry } when now < expiry -> Lwt.return token
+  | { token; expiry = None } -> token
+  | { token; expiry = Some expiry } when now < expiry -> token
   | _ ->
     Log.info (fun f -> f "Getting API token");
-    Lwt.catch t.get_token
-      (fun ex ->
-         Log.warn (fun f -> f "Error getting GitLab token: %a" Fmt.exn ex);
-         let token = Error (`Msg "Failed to get GitLab token") in
-         let expiry = Some (now +. 60.0) in
-         Lwt.return {token; expiry}
-      )
-    >|= fun token ->
+    let token =
+      try t.get_token ()
+      with ex ->
+        Log.warn (fun f -> f "Error getting GitLab token: %a" Fmt.exn ex);
+        let token = Error (`Msg "Failed to get GitLab token") in
+        let expiry = Some (now +. 60.0) in
+        {token; expiry}
+    in
     t.token <- token;
     token.token
 
@@ -222,11 +221,11 @@ let await_event ~owner_name =
     match Hashtbl.find_opt webhook_cond owner_name with
     | Some c -> c
     | None ->
-      let c = Lwt_condition.create () in
+      let c = Eio.Condition.create () in
       Hashtbl.add webhook_cond owner_name c;
       c
   in
-  Lwt_condition.wait cond
+  cond
 
 let get_commit project_id =
   let open Gitlab in
@@ -241,39 +240,38 @@ let get_commit project_id =
 (* Get latest Git ref for the default branch in GitLab? *)
 let get_default_ref _t (repo_id : Repo_id.t) =
   let prefix = "refs/heads/" in
-  Gitlab.Monad.run (get_commit repo_id.project_id) >>= fun (c, branch_name) ->
+  let c, branch_name =
+    Lwt_eio.run_lwt @@ fun () ->
+    Gitlab.Monad.run (get_commit repo_id.project_id)
+  in
   (* Get the first commit, which should be the latest one on that branch. ie the default branch. *)
-  Lwt.return { Commit_id.repo = repo_id
-             ; id = `Ref (prefix ^ branch_name)
-             ; hash = c.commit_id
-             ; committed_date = Gitlab_json.DateTime.unwrap c.commit_created_at
-             ; message = c.commit_message }
+  { Commit_id.repo = repo_id
+  ; id = `Ref (prefix ^ branch_name)
+  ; hash = c.commit_id
+  ; committed_date = Gitlab_json.DateTime.unwrap c.commit_created_at
+  ; message = c.commit_message }
 
 let make_head_commit_monitor t repo =
   let read () =
-    Lwt.catch
-      (fun () -> get_default_ref t repo >|= fun c -> Ok (t, c))
-      (fun ex -> Lwt_result.fail @@ `Msg (Fmt.str "GitLab query for %a failed: %a" Repo_id.pp repo Fmt.exn ex))
+    try Ok (t, get_default_ref t repo)
+    with ex -> Error (`Msg (Fmt.str "GitLab query for %a failed: %a" Repo_id.pp repo Fmt.exn ex))
   in
   let watch refresh =
     let owner_name = Fmt.str "%a" Repo_id.to_git repo in
-    let rec aux x =
-      x >>= fun () ->
-      let x = await_event ~owner_name in
-      refresh ();
-      Lwt_unix.sleep 10.0 >>= fun () ->   (* Limit updates to 1 per 10 seconds *)
-      aux x
-    in
-    let x = await_event ~owner_name in
-    let thread =
-      Lwt.catch
-        (fun () -> aux x)
-        (function
-          | Lwt.Canceled -> Lwt.return_unit
-          | ex -> Log.err (fun f -> f "head_commit thread failed: %a" Fmt.exn ex); Lwt.return_unit
+    let cond = await_event ~owner_name in
+    let mutex = Eio.Mutex.create () in
+    let cancelled = ref false in
+    Current.Eio_env.fork_background (fun () ->
+      while not !cancelled do
+        Eio.Mutex.use_rw ~protect:true mutex (fun () ->
+          Eio.Condition.await_no_mutex cond);
+        if not !cancelled then (
+          refresh ();
+          !Current.Job.sleep 10.0
         )
-    in
-    Lwt.return (fun () -> Lwt.cancel thread; Lwt.return_unit)
+      done
+    );
+    fun () -> cancelled := true; Eio.Condition.broadcast cond
   in
   let pp f = Fmt.pf f "Watch %a default ref head" Repo_id.pp repo in
   Current.Monitor.create ~read ~watch ~pp
@@ -332,11 +330,12 @@ module Commit = struct
         | `Pending -> `Pending
         | `Success -> `Success
       in
-      Current.Job.start job ~pool ~level:Current.Level.Above_average >>= fun () ->
+      Current.Job.start job ~pool ~level:Current.Level.Above_average;
       let { Key.commit; context } = key in
-      get_token t >>= function
+      match get_token t with
       | Error (`Msg m) -> failwith m
       | Ok token ->
+        Lwt_eio.run_lwt @@ fun () ->
         Lwt.try_bind
           (fun () ->
             Gitlab.Monad.run (
@@ -357,12 +356,12 @@ module Commit = struct
               Project.Commit.status ~token ~project_id ~sha new_status ()
               >>~ fun resp -> return resp)
           )
-          (fun (_ : Gitlab_t.commit_status) -> Lwt_result.return ())
+          (fun (_ : Gitlab_t.commit_status) -> Lwt.return (Ok ()))
           (fun ex ->
                Log.err (fun f -> f "@[<v2>%a failed: %a@]"
                             pp (key, status)
                             Fmt.exn ex);
-               Lwt_result.fail (`Msg (Fmt.str "Failed to set GitLab status %a" Fmt.exn ex))
+               Lwt.return (Error (`Msg (Fmt.str "Failed to set GitLab status %a" Fmt.exn ex)))
           )
   end
 
@@ -409,6 +408,7 @@ let query_branches token project_id =
 
 let exec_query token project_id =
   let token = Gitlab.Token.of_string token in
+  Lwt_eio.run_lwt @@ fun () ->
   Gitlab.Monad.run (query_branches token project_id)
 
 let parse_ref ~repo ~prefix (branch : Gitlab_t.branch_full) : Commit_id.t =
@@ -434,17 +434,14 @@ let parse_merge_request ~repo ?(branches : Gitlab_t.branch_full list = [])
       | None -> ""
       | Some br -> br.branch_full_commit.commit_message
   in
-  (* TODO merge_request_updated_at as a proxy for most recent git activity.
-     This isn't totally accurate but we would need extra calls to retrieve that.
-  *)
-  (* TODO: Recover if the merge request does not have a SHA *)
   { Commit_id.repo; id = `MR mr'; hash;
     committed_date = Gitlab_json.DateTime.unwrap committed_date ; message }
 
 let get_refs t (repo : Repo_id.t) =
-  get_token t >>= function
+  match get_token t with
   | Error (`Msg m) -> failwith m
-  | Ok token -> exec_query token repo.project_id >|= fun (default_branch, branches, prs) ->
+  | Ok token ->
+    let default_branch, branches, prs = exec_query token repo.project_id in
     let prefix = "refs/heads/" in
     let refs = List.map (parse_ref ~repo ~prefix) branches in
     let prs = List.map (parse_merge_request ~repo ~branches) prs in
@@ -465,29 +462,25 @@ let get_refs t (repo : Repo_id.t) =
 
 let make_refs_monitor t repo =
   let read () =
-    Lwt.catch
-      (fun () -> get_refs t repo >|= Stdlib.Result.ok)
-      (fun ex -> Lwt_result.fail @@ `Msg (Fmt.str "GitLab query for %a failed: %a" Repo_id.pp repo Fmt.exn ex))
+    try Ok (get_refs t repo)
+    with ex -> Error (`Msg (Fmt.str "GitLab query for %a failed: %a" Repo_id.pp repo Fmt.exn ex))
   in
   let watch refresh =
     let owner_name = Fmt.str "%a" Repo_id.to_git repo in
-    let rec aux x =
-      x >>= fun () ->
-      let x = await_event ~owner_name in
-      refresh ();
-      Lwt_unix.sleep 10.0 >>= fun () ->   (* Limit updates to 1 per 10 seconds *)
-      aux x
-    in
-    let x = await_event ~owner_name in
-    let thread =
-      Lwt.catch
-        (fun () -> aux x)
-        (function
-         | Lwt.Canceled -> Lwt.return_unit  (* (could clear metrics here) *)
-         | ex -> Log.err (fun f -> f "refs thread failed: %a" Fmt.exn ex); Lwt.return_unit
+    let cond = await_event ~owner_name in
+    let mutex = Eio.Mutex.create () in
+    let cancelled = ref false in
+    Current.Eio_env.fork_background (fun () ->
+      while not !cancelled do
+        Eio.Mutex.use_rw ~protect:true mutex (fun () ->
+          Eio.Condition.await_no_mutex cond);
+        if not !cancelled then (
+          refresh ();
+          !Current.Job.sleep 10.0
         )
-    in
-    Lwt.return (fun () -> Lwt.cancel thread; Lwt.return_unit)
+      done
+    );
+    fun () -> cancelled := true; Eio.Condition.broadcast cond
   in
   let pp f = Fmt.pf f "Watch %a CI refs" Repo_id.pp repo in
   Current.Monitor.create ~read ~watch ~pp
@@ -585,43 +578,37 @@ module Anonymous = struct
         >|= fun x -> Option.map (fun (x,_) -> x.Gitlab_t.commit_id) x |> Option.get
       | `MR mr_no ->
         Project.merge_request ~project_id ~merge_request_iid:(string_of_int mr_no.id) () >>~ fun x ->
-        (* TODO: Recover if the merge request does not have a SHA *)
         return @@ Option.get x.Gitlab_t.merge_request_sha
     in
+    Lwt_eio.run_lwt @@ fun () ->
     Gitlab.Monad.run cmd
 
   let head_of (repo : Repo_id.t) (gref : Ref.t)=
     let owner_name = Fmt.str "%a" Repo_id.to_git repo in
     let read () =
-      Lwt.try_bind
-        (fun () -> query_head repo gref)
-        (fun hash ->
-            let id = { Commit_id.repo; hash; id = gref; committed_date = "" ; message = ""} in
-          Lwt_result.return (Commit_id.to_git id)
-        )
-        (fun ex ->
-           Log.warn (fun f -> f "GitLab query_head failed: %a" Fmt.exn ex);
-           Lwt_result.fail (`Msg (Fmt.str "Failed to get head of %a:%a" Repo_id.pp repo Ref.pp gref))
-        )
+      try
+        let hash = query_head repo gref in
+        let id = { Commit_id.repo; hash; id = gref; committed_date = "" ; message = ""} in
+        Ok (Commit_id.to_git id)
+      with ex ->
+        Log.warn (fun f -> f "GitLab query_head failed: %a" Fmt.exn ex);
+        Error (`Msg (Fmt.str "Failed to get head of %a:%a" Repo_id.pp repo Ref.pp gref))
     in
     let watch refresh =
-      let rec aux x =
-        x >>= fun () ->
-        let x = await_event ~owner_name in
-        refresh ();
-        Lwt_unix.sleep 10.0 >>= fun () ->   (* Limit updates to 1 per 10 seconds *)
-        aux x
-      in
-      let x = await_event ~owner_name in
-      let thread =
-        Lwt.catch
-          (fun () -> aux x)
-          (function
-            | Lwt.Canceled -> Lwt.return_unit
-            | ex -> Log.err (fun f -> f "Anonymous.head thread failed: %a" Fmt.exn ex); Lwt.return_unit
+      let cond = await_event ~owner_name in
+      let mutex = Eio.Mutex.create () in
+      let cancelled = ref false in
+      Current.Eio_env.fork_background (fun () ->
+        while not !cancelled do
+          Eio.Mutex.use_rw ~protect:true mutex (fun () ->
+            Eio.Condition.await_no_mutex cond);
+          if not !cancelled then (
+            refresh ();
+            !Current.Job.sleep 10.0
           )
-      in
-      Lwt.return (fun () -> Lwt.cancel thread; Lwt.return_unit)
+        done
+      );
+      fun () -> cancelled := true; Eio.Condition.broadcast cond
     in
     let pp f = Fmt.pf f "Query head of %a:%a" Repo_id.pp repo Ref.pp gref in
     let monitor = Current.Monitor.create ~read ~watch ~pp in

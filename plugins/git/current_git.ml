@@ -1,5 +1,4 @@
 open Current.Syntax
-open Lwt.Infix
 
 let src = Logs.Src.create "current.git" ~doc:"OCurrent git plugin"
 module Log = (val Logs.src_log src : Logs.LOG)
@@ -7,10 +6,7 @@ module Log = (val Logs.src_log src : Logs.LOG)
 module Commit_id = Commit_id
 module Commit = Commit
 
-let ( >>!= ) x f =
-  x >>= function
-  | Ok y -> f y
-  | Error _ as e -> Lwt.return e
+let ( >>!= ) x f = match x with Ok v -> f v | Error _ as e -> e
 
 let make_auth_env token =
   let b64 = Base64.encode_string ("x-access-token:" ^ token) in
@@ -31,19 +27,19 @@ module Fetch = struct
       if Commit_id.is_local key then Current.Level.Harmless
       else Current.Level.Mostly_harmless
     in
-    Current.Job.start job ~level >>= fun () ->
-    Lwt_mutex.with_lock (Clone.repo_lock remote_repo) @@ fun () ->
+    Current.Job.start job ~level;
+    Eio.Mutex.use_rw ~protect:true (Clone.repo_lock remote_repo) @@ fun () ->
     let local_repo = Cmd.local_copy remote_repo in
     (* Ensure we have a local clone of the repository. *)
     begin
-      if Cmd.dir_exists local_repo then Lwt.return (Ok ())
+      if Cmd.dir_exists local_repo then Ok ()
       else Cmd.git_clone ~cancellable:true ~job ?env ~src:remote_repo local_repo
     end >>!= fun () ->
     let commit = { Commit.repo = local_repo; id = key } in
     (* Fetch the commit (if missing). *)
     begin
-      Commit.check_cached ~cancellable:false ~job commit >>= function
-      | Ok () -> Lwt.return (Ok ())
+      match Commit.check_cached ~cancellable:false ~job commit with
+      | Ok () -> Ok ()
       | Error _ -> Cmd.git_fetch ~cancellable:true ~job ?env ~recurse_submodules:false ~src:remote_repo ~dst:local_repo gref
     end >>!= fun () ->
     (* Check we got the commit we wanted. *)
@@ -63,7 +59,7 @@ module Fetch = struct
     Cmd.git_submodule_sync ~cancellable:false ~job ~repo:local_repo >>!= fun () ->
     Cmd.git_submodule_deinit ~force:true ~all:true ~cancellable:false ~job ~repo:local_repo >>!= fun () ->
     Cmd.git_submodule_update ~init:true ~cancellable:true ~fetch:true ~job ~repo:local_repo >>!= fun () ->
-    Lwt.return @@ Ok commit
+    Ok commit
 
   let pp f key = Fmt.pf f "git fetch %a" Key.pp key
 
@@ -90,29 +86,29 @@ let with_checkout ?pool ~job commit fn =
   Current.Job.log job "@[<v2>Checking out commit %s. To reproduce:@,%a@]"
     short_hash Commit_id.pp_user_clone id;
   let switch = Current.Switch.create ~label:"clone" () in
-  Lwt.finalize
+  Fun.protect
     (fun () ->
        begin
          match pool with
          | Some pool -> Current.Job.use_pool ~switch job pool
-         | None -> Lwt.return_unit
-       end >>= fun () ->
+         | None -> ()
+       end;
        Current.Process.with_tmpdir ~prefix:"git-checkout" @@ fun tmpdir ->
        Cmd.cp_r ~cancellable:true ~job ~src:(Fpath.(repo / ".git")) ~dst:tmpdir >>!= fun () ->
        Cmd.git_submodule_deinit ~force:true ~all:true ~cancellable:false ~job ~repo:tmpdir >>!= fun () ->
-       Cmd.git_reset_hard ~job ~repo:tmpdir id.Commit_id.hash >>= function
+       match Cmd.git_reset_hard ~job ~repo:tmpdir id.Commit_id.hash with
        | Ok () ->
          Cmd.git_submodule_update ~init:true ~cancellable:true ~fetch:false ~job ~repo:tmpdir >>!= fun () ->
-         Current.Switch.turn_off switch >>= fun () ->
+         Current.Switch.turn_off switch;
          fn tmpdir
        | Error e ->
-         Commit.check_cached ~cancellable:false ~job commit >>= function
+         (match Commit.check_cached ~cancellable:false ~job commit with
          | Error not_cached ->
            Fetch_cache.invalidate id;
-           Lwt.return (Error not_cached)
-         | Ok () -> Lwt.return (Error e)
+           Error not_cached
+         | Ok () -> Error e)
     )
-    (fun () -> Current.Switch.turn_off switch)
+    ~finally:(fun () -> Current.Switch.turn_off switch)
 
 module Local = struct
   module Ref_map = Map.Make(String)
@@ -134,7 +130,11 @@ module Local = struct
 
   let read_reference t gref =
     let cmd = [| "git"; "-C"; Fpath.to_string t.repo; "rev-parse"; "--revs-only"; gref |] in
-    Lwt_process.pread ("", cmd) >|= fun out ->
+    let ic = Unix.open_process_in (String.concat " " (Array.to_list cmd)) in
+    let out = Fun.protect
+      (fun () -> In_channel.input_all ic)
+      ~finally:(fun () -> ignore (Unix.close_process_in ic))
+    in
     match String.trim out with
     | "" -> Fmt.error_msg "Unknown ref %S" gref
     | hash ->
@@ -149,20 +149,22 @@ module Local = struct
     let watch refresh =
       let watch_dir = Fpath.append dot_git (Fpath.v @@ Filename.dirname gref) in
       Log.debug (fun f -> f "Installing watch for %a" Fpath.pp watch_dir);
-      Irmin_watcher.hook (next_id ()) (Fpath.to_string watch_dir) (fun path ->
-          if path = Filename.basename gref then (
-            Log.info (fun f -> f "Detected change in %S" path);
-            refresh ();
-          ) else (
-            Log.debug (fun f -> f "Ignoring change in %S" path);
-          );
-          Lwt.return_unit
-        )
-      >|= fun unwatch ->
+      let unwatch =
+        Lwt_eio.run_lwt (fun () ->
+          Irmin_watcher.hook (next_id ()) (Fpath.to_string watch_dir) (fun path ->
+              if path = Filename.basename gref then (
+                Log.info (fun f -> f "Detected change in %S" path);
+                refresh ();
+              ) else (
+                Log.debug (fun f -> f "Ignoring change in %S" path);
+              );
+              Lwt.return_unit
+            ))
+      in
       Log.debug (fun f -> f "Watch installed for %a" Fpath.pp watch_dir);
       fun () ->
         Log.debug (fun f -> f "Unwatching %a" Fpath.pp watch_dir);
-        unwatch ()
+        Lwt_eio.run_lwt (fun () -> unwatch ())
     in
     let pp f =
       Fmt.pf f "%a#%s" pp_repo t gref
@@ -210,24 +212,26 @@ module Local = struct
 
   let make_head repo =
     let dot_git = Fpath.(repo / ".git") in
-    let read () = Lwt.return (read_head repo) in
+    let read () = read_head repo in
     let watch refresh =
       let watch_dir = dot_git in
       Log.debug (fun f -> f "Installing watch for %a" Fpath.pp watch_dir);
-      Irmin_watcher.hook (next_id ()) (Fpath.to_string watch_dir) (fun path ->
-          if path = "HEAD" then (
-            Log.info (fun f -> f "Detected change in %S" path);
-            refresh ();
-          ) else (
-            Log.debug (fun f -> f "Ignoring change in %S" path);
-          );
-          Lwt.return_unit
-        )
-      >|= fun unwatch ->
+      let unwatch =
+        Lwt_eio.run_lwt (fun () ->
+          Irmin_watcher.hook (next_id ()) (Fpath.to_string watch_dir) (fun path ->
+              if path = "HEAD" then (
+                Log.info (fun f -> f "Detected change in %S" path);
+                refresh ();
+              ) else (
+                Log.debug (fun f -> f "Ignoring change in %S" path);
+              );
+              Lwt.return_unit
+            ))
+      in
       Log.debug (fun f -> f "Watch installed for %a" Fpath.pp watch_dir);
       fun () ->
         Log.debug (fun f -> f "Unwatching %a" Fpath.pp watch_dir);
-        unwatch ()
+        Lwt_eio.run_lwt (fun () -> unwatch ())
     in
     let pp f =
       Fmt.pf f "HEAD(%a)" Fpath.pp repo

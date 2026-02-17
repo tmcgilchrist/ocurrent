@@ -1,5 +1,4 @@
 open Current.Syntax
-open Lwt.Infix
 
 module Metrics = struct
   open Prometheus
@@ -23,9 +22,9 @@ type t = {
   repos : (Api.Repo.t * repository_metadata) list Current.Monitor.t;
 }
 
-let installation_repositories_cond = Lwt_condition.create ()
+let installation_repositories_cond = Eio.Condition.create ()
 
-let input_installation_repositories_webhook () = Lwt_condition.broadcast installation_repositories_cond ()
+let input_installation_repositories_webhook () = Eio.Condition.broadcast installation_repositories_cond
 
 let pp f t = Fmt.string f t.account
 
@@ -43,7 +42,9 @@ let next headers =
     )
   |> Option.map (fun link -> link.Cohttp.Link.target)
 
-let list_repositories ~api ~token ~account =
+(* Internal Lwt function — called within Lwt_eio.run_lwt *)
+let list_repositories_lwt ~api ~token ~account =
+  let open Lwt.Infix in
   let headers = Cohttp.Header.init_with "Authorization" ("bearer " ^ token) in
   let headers = Cohttp.Header.add headers "accept" "application/vnd.github.machine-man-preview+json" in
   let rec aux uri =
@@ -81,29 +82,34 @@ let list_repositories ~api ~token ~account =
   Prometheus.Gauge.set (Metrics.repositories_total account) (float_of_int (List.length repos));
   repos
 
+let list_repositories ~api ~token ~account =
+  Lwt_eio.run_lwt (fun () -> list_repositories_lwt ~api ~token ~account)
+
 let v ~iid ~account ~api =
   let read () =
-    Api.get_token api >>= function
+    match Api.get_token api with
     | Error (`Msg m) -> failwith m
     | Ok token ->
-      Lwt.try_bind
-        (fun () -> list_repositories ~api ~token ~account)
-        Lwt_result.return
-        (fun ex ->
-           Log.warn (fun f -> f "Error reading GitHub installations (will retry in 30s): %a" Fmt.exn ex);
-           Lwt_unix.sleep 30.0 >>= fun () ->
-           list_repositories ~api ~token ~account >|= Stdlib.Result.ok
-        )
+      begin try
+        Ok (list_repositories ~api ~token ~account)
+      with ex ->
+        Log.warn (fun f -> f "Error reading GitHub installations (will retry in 30s): %a" Fmt.exn ex);
+        !Current.Job.sleep 30.0;
+        Ok (list_repositories ~api ~token ~account)
+      end
   in
   let watch refresh =
-    let rec aux event =
-      event >>= fun () ->
-      let event = Lwt_condition.wait installation_repositories_cond in
-      refresh ();
-      aux event
-    in
-    let thread = aux (Lwt_condition.wait installation_repositories_cond) in
-    Lwt.return (fun () -> Lwt.cancel thread; Lwt.return_unit) in
+    let cond = installation_repositories_cond in
+    let cancelled = ref false in
+    Current.Eio_env.fork_background (fun () ->
+      while not !cancelled do
+        Eio.Condition.await_no_mutex cond;
+        if not !cancelled then
+          refresh ()
+      done
+    );
+    fun () -> cancelled := true; Eio.Condition.broadcast cond
+  in
   let pp f = Fmt.string f account in
   let repos = Current.Monitor.create ~read ~watch ~pp in
   { iid; account; api; repos }

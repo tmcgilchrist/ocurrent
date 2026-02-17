@@ -8,14 +8,16 @@
   current
   current.cache
   current.term
+  eio
   fmt
   fpath
   irmin-watcher
   logs
   lwt
-  lwt.unix
+  lwt_eio
   mirage-crypto
   ppx_deriving_yojson
-  result)
+  result
+  unix)
  (preprocess
   (pps ppx_deriving_yojson)))

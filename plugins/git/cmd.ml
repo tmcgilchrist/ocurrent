@@ -1,4 +1,3 @@
-open Lwt.Infix
 
 module Metrics = struct
   open Prometheus
@@ -76,7 +75,7 @@ let git_remote_set_url ~job ~repo ~remote url =
 
 let git_rev_parse ?(cancellable=false) ~job ~repo x =
   let cmd = ["git"; "-C"; Fpath.to_string repo; "rev-parse"; x] in
-  Current.Process.check_output ~cancellable ~job ("", Array.of_list cmd) >|= Stdlib.Result.map String.trim
+  Current.Process.check_output ~cancellable ~job ("", Array.of_list cmd) |> Stdlib.Result.map String.trim
 
 let cp_r ~cancellable ~job ~src ~dst =
   let cmd = [| "cp"; "-a"; "--"; Fpath.to_string src; Fpath.to_string dst |] in

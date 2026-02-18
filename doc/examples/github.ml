@@ -63,12 +63,12 @@ let main config mode github repo =
     Current_web.routes engine
   in
   let site = Current_web.Site.(v ~has_role) ~name:program_name routes in
-  Lwt_main.run begin
-    Lwt.choose [
-      Current.Engine.thread engine;
-      Current_web.run ~mode site;
-    ]
-  end
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  Current.Eio_env.eio_sw := Some sw;
+  Lwt_eio.with_event_loop ~clock:(Eio.Stdenv.clock env) @@ fun _ ->
+  Eio.Fiber.fork ~sw (fun () -> Current.Engine.thread engine);
+  Lwt_eio.run_lwt (fun () -> Current_web.run ~mode site) |> ignore
 
 (* Command-line parsing *)
 
@@ -85,6 +85,6 @@ let repo =
 let cmd =
   let doc = "Monitor a GitHub repository." in
   let info = Cmd.info program_name ~doc in
-  Cmd.v info Term.(term_result (const main $ Current.Config.cmdliner $ Current_web.cmdliner $ Current_github.Api.cmdliner $ repo))
+  Cmd.v info Term.(const main $ Current.Config.cmdliner $ Current_web.cmdliner $ Current_github.Api.cmdliner $ repo)
 
 let () = exit @@ Cmd.eval cmd

@@ -98,7 +98,7 @@ let render ctx ~actions ~job_id ~log:path =
                 | "", _ ->
                   begin match Current.Job.lookup_running job_id with
                     | None -> i := `Done; Lwt.return_some post
-                    | Some job -> Current.Job.wait_for_log_data job >>= aux
+                    | Some job -> Lwt_eio.run_eio (fun () -> Eio.Promise.await (Current.Job.wait_for_log_data job)) >>= fun () -> aux ()
                   end
                 | (data, next) ->
                   i := `Log next;

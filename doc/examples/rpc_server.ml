@@ -12,8 +12,6 @@
 
 let program_name = "rpc_server"
 
-open Lwt.Infix
-
 module Git = Current_git
 module Docker = Current_docker.Default
 module Rpc = Current_rpc.Impl(Current)
@@ -39,19 +37,19 @@ let main config mode capnp repo =
   let engine = Current.Engine.create ~config (pipeline ~repo) in
   let service_id = Capnp_rpc_unix.Vat_config.derived_id capnp "engine" in
   let restore = Capnp_rpc_net.Restorer.single service_id (Rpc.engine engine) in
-  Lwt_main.run begin
-    Capnp_rpc_unix.serve capnp ~restore >>= fun vat ->
-    let uri = Capnp_rpc_unix.Vat.sturdy_uri vat service_id in
-    let ch = open_out cap_file in
-    output_string ch (Uri.to_string uri ^ "\n");
-    close_out ch;
-    Logs.app (fun f -> f "Wrote capability reference to %S" cap_file);
-    let site = Current_web.Site.(v ~has_role:allow_all) ~name:program_name (Current_web.routes engine) in
-    Lwt.choose [
-      Current.Engine.thread engine;
-      Current_web.run ~mode site;
-    ]
-  end
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  Current.Eio_env.eio_sw := Some sw;
+  Lwt_eio.with_event_loop ~clock:(Eio.Stdenv.clock env) @@ fun _ ->
+  let vat = Lwt_eio.run_lwt (fun () -> Capnp_rpc_unix.serve capnp ~restore) in
+  let uri = Capnp_rpc_unix.Vat.sturdy_uri vat service_id in
+  let ch = open_out cap_file in
+  output_string ch (Uri.to_string uri ^ "\n");
+  close_out ch;
+  Logs.app (fun f -> f "Wrote capability reference to %S" cap_file);
+  let site = Current_web.Site.(v ~has_role:allow_all) ~name:program_name (Current_web.routes engine) in
+  Eio.Fiber.fork ~sw (fun () -> Current.Engine.thread engine);
+  Lwt_eio.run_lwt (fun () -> Current_web.run ~mode site) |> ignore
 
 (* Command-line parsing *)
 
@@ -74,6 +72,6 @@ let man = [
 let cmd =
   let doc = "A build server that can be controlled via Cap'n Proto RPC" in
   let info = Cmd.info program_name ~doc ~man in
-  Cmd.v info Term.(term_result (const main $ Current.Config.cmdliner $ Current_web.cmdliner $ Capnp_rpc_unix.Vat_config.cmd $ repo))
+  Cmd.v info Term.(const main $ Current.Config.cmdliner $ Current_web.cmdliner $ Capnp_rpc_unix.Vat_config.cmd $ repo)
 
 let () = exit @@ Cmd.eval cmd

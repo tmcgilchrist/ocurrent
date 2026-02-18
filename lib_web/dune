@@ -20,6 +20,8 @@
   current
   current.cache
   current.term
+  eio
+  lwt_eio
   csv
   ansi
   fmt

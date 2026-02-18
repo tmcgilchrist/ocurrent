@@ -1,5 +1,3 @@
-open Lwt.Infix
-
 let program_name = "docker_build_local"
 
 module Git = Current_git
@@ -23,20 +21,22 @@ let pipeline ~repo () =
 
 
 let find_git_root dir =
-  let cmd = [| "git"; "-C"; dir; "rev-parse"; "--show-toplevel" |] in
-  Lwt_process.pread ("", cmd) >|= String.trim
+  let cmd = Printf.sprintf "git -C %s rev-parse --show-toplevel" (Filename.quote dir) in
+  let ic = Unix.open_process_in cmd in
+  let result = Fun.protect (fun () -> input_line ic) ~finally:(fun () -> ignore (Unix.close_process_in ic)) in
+  String.trim result
 
 let main config mode repo =
-Lwt_main.run begin
-    find_git_root repo >>= fun repo ->
-      let repo = Git.Local.v (Fpath.v repo) in
-      let engine = Current.Engine.create ~config (pipeline ~repo) in
-      let site = Current_web.Site.(v ~has_role:allow_all) ~name:program_name (Current_web.routes engine) in
-        Lwt.choose [
-          Current.Engine.thread engine;
-          Current_web.run ~mode site;
-        ]
-      end
+  let repo = find_git_root repo in
+  let repo = Git.Local.v (Fpath.v repo) in
+  let engine = Current.Engine.create ~config (pipeline ~repo) in
+  let site = Current_web.Site.(v ~has_role:allow_all) ~name:program_name (Current_web.routes engine) in
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  Current.Eio_env.eio_sw := Some sw;
+  Lwt_eio.with_event_loop ~clock:(Eio.Stdenv.clock env) @@ fun _ ->
+  Eio.Fiber.fork ~sw (fun () -> Current.Engine.thread engine);
+  Lwt_eio.run_lwt (fun () -> Current_web.run ~mode site) |> ignore
 
 (* Command-line parsing *)
 
@@ -53,6 +53,6 @@ let repo =
 let cmd =
   let doc = "Build the head commit of a local Git repository using Docker." in
   let info = Cmd.info program_name ~doc in
-  Cmd.v info Term.(term_result (const main $ Current.Config.cmdliner $ Current_web.cmdliner $ repo))
+  Cmd.v info Term.(const main $ Current.Config.cmdliner $ Current_web.cmdliner $ repo)
 
 let () = exit @@ Cmd.eval cmd

@@ -33,14 +33,18 @@
   current_ssh
   dockerfile
   duration
+  eio
+  eio_main
   fmt.tty
   fpath
   logs.fmt
   lwt
   lwt.unix
+  lwt_eio
   prometheus-app.unix
   result
   routes
+  unix
   uri
   ppx_deriving_yojson.runtime
   yojson)

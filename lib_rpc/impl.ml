@@ -30,7 +30,7 @@ module Make (Current : S.CURRENT) = struct
             begin match Current.Job.lookup_running job_id with
               | None -> Lwt_result.return x
               | Some job ->
-                Current.Job.wait_for_log_data job >>= aux
+                Lwt_eio.run_eio (fun () -> Eio.Promise.await (Current.Job.wait_for_log_data job)) >>= fun () -> aux ()
             end
           | x -> Lwt_result.return x
         in

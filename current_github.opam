@@ -51,15 +51,13 @@ depends: [
   "base64" {>= "3.4.0"}
   "cmdliner" {>= "1.1.0"}
   "cohttp-lwt-unix" {>= "6.0.0"}
-  "cstruct" {>= "5.2.0"}
+  "digestif" {>= "1.0.0"}
   "duration"
   "fmt" {>= "0.8.9"}
   "github-unix" {>= "4.4.0"}
-  "hex" {>= "1.4.0"}
   "logs" {>= "0.7.0"}
   "lwt" {>= "5.7"}
-  "mirage-crypto" {< "1.0.0"}
-  "mirage-crypto-pk" {< "1.0.0"}
+  "mirage-crypto-pk"
   "ppx_deriving_yojson" {>= "3.6.1"}
   "prometheus" {>= "0.7"}
   "ptime"

@@ -16,7 +16,6 @@
  (package current_examples)
  (libraries
   capnp-rpc
-  capnp-rpc-lwt
   capnp-rpc-net
   capnp-rpc-unix
   cmdliner

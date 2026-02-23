@@ -5,7 +5,6 @@
   base64
   cmdliner
   cohttp-lwt-unix
-  cstruct
   current
   current.cache
   current.term
@@ -20,9 +19,8 @@
   lwt
   lwt.unix
   lwt_eio
-  mirage-crypto
+  digestif
   mirage-crypto-pk
-  hex
   prometheus
   result
   rresult

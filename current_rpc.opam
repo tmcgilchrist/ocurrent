@@ -43,18 +43,14 @@ depends: [
   "dune" {>= "3.16"}
   "ocaml" {>= "5.2.0"}
   "capnp" {>= "3.4.0"}
-  "capnp-rpc" {>= "1.2.3"}
-  "capnp-rpc-lwt" {>= "1.2.3"}
+  "capnp-rpc" {>= "2.0"}
+  "eio" {>= "1.2"}
   "fmt" {>= "0.8.9"}
   "fpath"
   "logs" {>= "0.7.0"}
-  "lwt" {>= "5.7"}
   "result" {>= "1.5"}
   "stdint" {>= "0.7.0"}
   "odoc" {with-doc}
-]
-conflicts: [
-  "x509" {= "0.11.0"}
 ]
 build: [
   ["dune" "subst"] {dev}

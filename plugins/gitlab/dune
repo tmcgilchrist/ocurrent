@@ -2,12 +2,13 @@
  (public_name current_gitlab)
  (libraries
   cmdliner
+  cohttp-lwt-unix
   current
   current.cache
   current.term
   current_git
   current_web
-  gitlab-unix
+  gitlab
   fmt
   logs
   lwt

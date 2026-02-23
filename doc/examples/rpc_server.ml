@@ -32,16 +32,15 @@ let pipeline ~repo () =
   let image = Docker.build ~pull ~timeout (`Git src) in
   Docker.run image ~args:["dune"; "exec"; "--"; "examples/docker_build_local.exe"; "--help"]
 
-let main config mode capnp repo =
+let main env config mode capnp repo =
   let repo = Git.Local.v (Fpath.v repo) in
   let engine = Current.Engine.create ~config (pipeline ~repo) in
   let service_id = Capnp_rpc_unix.Vat_config.derived_id capnp "engine" in
   let restore = Capnp_rpc_net.Restorer.single service_id (Rpc.engine engine) in
-  Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   Current.Eio_env.eio_sw := Some sw;
   Lwt_eio.with_event_loop ~clock:(Eio.Stdenv.clock env) @@ fun _ ->
-  let vat = Lwt_eio.run_lwt (fun () -> Capnp_rpc_unix.serve capnp ~restore) in
+  let vat = Capnp_rpc_unix.serve ~sw ~restore capnp in
   let uri = Capnp_rpc_unix.Vat.sturdy_uri vat service_id in
   let ch = open_out cap_file in
   output_string ch (Uri.to_string uri ^ "\n");
@@ -69,9 +68,11 @@ let man = [
   (* `S "CAP'N PROTO OPTIONS"; *)
 ]
 
-let cmd =
-  let doc = "A build server that can be controlled via Cap'n Proto RPC" in
-  let info = Cmd.info program_name ~doc ~man in
-  Cmd.v info Term.(const main $ Current.Config.cmdliner $ Current_web.cmdliner $ Capnp_rpc_unix.Vat_config.cmd $ repo)
-
-let () = exit @@ Cmd.eval cmd
+let () =
+  Eio_main.run @@ fun env ->
+  let cmd =
+    let doc = "A build server that can be controlled via Cap'n Proto RPC" in
+    let info = Cmd.info program_name ~doc ~man in
+    Cmd.v info Term.(const (main env) $ Current.Config.cmdliner $ Current_web.cmdliner $ Capnp_rpc_unix.Vat_config.cmd env $ repo)
+  in
+  exit @@ Cmd.eval cmd

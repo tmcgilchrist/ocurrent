@@ -4,10 +4,10 @@
   astring
   base64
   bos
-  cstruct
   current
   current.cache
   current.term
+  digestif
   eio
   fmt
   fpath
@@ -15,7 +15,6 @@
   logs
   lwt
   lwt_eio
-  mirage-crypto
   ppx_deriving_yojson
   result
   unix)

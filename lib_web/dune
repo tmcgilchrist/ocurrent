@@ -16,7 +16,6 @@
   cmdliner
   cohttp-lwt-unix
   conduit-lwt-unix
-  cstruct
   current
   current.cache
   current.term
@@ -29,7 +28,7 @@
   logs
   lwt
   lwt.unix
-  mirage-crypto
+  digestif
   mirage-crypto-rng
   mirage-crypto-rng.unix
   multipart_form-lwt
@@ -39,8 +38,6 @@
   re
   result
   routes
-  session
-  session-cohttp-lwt
   sexplib
   sqlite3
   tyxml

@@ -1,7 +1,3 @@
-open Lwt.Infix
-
-module Server = Cohttp_lwt_unix.Server
-
 type t = {
   client_id : string;
   client_secret: string;
@@ -38,7 +34,9 @@ end
 let make_login_uri t ~csrf =
   Endpoint.authorize ~scopes:t.scopes ~state:csrf t
 
+(* These functions use Lwt HTTP client calls and are wrapped with Lwt_eio.run_lwt at the call site *)
 let get_access_token t ~state code =
+  let open Lwt.Infix in
   let headers = Cohttp.Header.init_with "Accept" "application/json" in
   Cohttp_lwt_unix.Client.post ~headers (Endpoint.access_token t ~state code) >>= fun (resp, body) ->
   Cohttp_lwt.Body.to_string body >|= fun body ->
@@ -49,6 +47,7 @@ let get_access_token t ~state code =
   | err -> Error (err, body)
 
 let get_user token =
+  let open Lwt.Infix in
   let headers = Cohttp.Header.init_with "Authorization" ("token " ^ token) in
   Cohttp_lwt_unix.Client.get ~headers Endpoint.user >>= fun (resp, body) ->
   Cohttp_lwt.Body.to_string body >|= fun body ->
@@ -76,41 +75,44 @@ let configuration_howto ctx =
       pre [ txt (example_config ()) ]
     ]
 
+let respond_error ~status ~body () =
+  Cohttp_eio.Server.respond_string ~status ~body ()
+
 let login t : Current_web.Resource.t = object
   method get_raw site request =
-    Current_web.Context.of_request ~site request >>= fun ctx ->
+    let ctx = Current_web.Context.of_request ~site request in
     match t with
     | None -> configuration_howto ctx
     | Some t ->
       let uri = Cohttp.Request.uri request in
       match Uri.get_query_param uri "code", Uri.get_query_param uri "state" with
-      | None, _ -> Server.respond_error ~status:`Bad_request ~body:"Missing code" ()
-      | _, None -> Server.respond_error ~status:`Bad_request ~body:"Missing state" ()
+      | None, _ -> respond_error ~status:`Bad_request ~body:"Missing code" ()
+      | _, None -> respond_error ~status:`Bad_request ~body:"Missing state" ()
       | Some code, Some state ->
         if state <> Current_web.Context.csrf ctx then (
-          Server.respond_error ~status:`Bad_request ~body:"Bad CSRF token" ()
+          respond_error ~status:`Bad_request ~body:"Bad CSRF token" ()
         ) else (
-          get_access_token t ~state code >>= function
+          match Lwt_eio.run_lwt (fun () -> get_access_token t ~state code) with
           | Error (status, msg) ->
             Log.warn (fun f -> f "Failed to get OAuth token from GitHub: %s: %s" (Cohttp.Code.string_of_status status) msg);
-            Server.respond_error ~status:`Internal_server_error ~body:"Failed to get token" ()
+            respond_error ~status:`Internal_server_error ~body:"Failed to get token" ()
           | Ok token ->
-            get_user token >>= function
+            match Lwt_eio.run_lwt (fun () -> get_user token) with
             | Error (status, msg) ->
               Log.warn (fun f -> f "Failed to get user details from GitHub: %s: %s" (Cohttp.Code.string_of_status status) msg);
-              Server.respond_error ~status:`Internal_server_error ~body:"Failed to get user details" ()
+              respond_error ~status:`Internal_server_error ~body:"Failed to get user details" ()
             | Ok user ->
               Log.info (fun f -> f "Successful login for %S" user);
               match Current_web.User.v user with
               | Error (`Msg m) ->
                 Log.warn (fun f -> f "Failed to create user: %s" m);
-                Server.respond_error ~status:`Bad_request ~body:"Bad user" ()
+                respond_error ~status:`Bad_request ~body:"Bad user" ()
               | Ok user ->
                 Current_web.Context.set_user ctx user
         )
 
   method post_raw _ _ _ =
-    Server.respond_error ~status:`Bad_request ~body:"Bad method" ()
+    respond_error ~status:`Bad_request ~body:"Bad method" ()
 
   method nav_link = None
 end

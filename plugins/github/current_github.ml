@@ -1,5 +1,3 @@
-open Lwt.Infix
-
 module Repo_id = Repo_id
 module Api = Api
 module App = App
@@ -43,12 +41,12 @@ let webhook ~engine ~get_job_ids ~webhook_secret = object
     let event_str  = Option.value ~default:"NONE" event in
     Log.info (fun f -> f "Got GitHub event %S" event_str);
     Prometheus.Counter.inc_one (Metrics.webhook_events_total event_str);
-    Cohttp_lwt.Body.to_string body >>= fun body ->
+    let body = Current_web.Resource.body_to_string body in
     let json_body = Yojson.Safe.from_string body in
     match validate_webhook_payload webhook_secret body headers event_str with
     | Error msg ->
       Log.warn (fun f -> f "%s" msg);
-      Cohttp_lwt_unix.Server.respond_string ~status:`Unauthorized ~body:"Invalid X-Hub-Signature-256" ()
+      Cohttp_eio.Server.respond_string ~status:`Unauthorized ~body:"Invalid X-Hub-Signature-256" ()
     | Ok () ->
       let event_v = Webhook_event.validate event in
       begin match event_v with
@@ -62,5 +60,5 @@ let webhook ~engine ~get_job_ids ~webhook_secret = object
             in
             Api.rebuild_webhook ~engine ~event:c ~get_job_ids json_body
       end;
-      Cohttp_lwt_unix.Server.respond_string ~status:`OK ~body:"OK" ()
+      Cohttp_eio.Server.respond_string ~status:`OK ~body:"OK" ()
 end

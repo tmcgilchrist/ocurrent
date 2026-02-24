@@ -14,24 +14,25 @@
   base64
   bos
   cmdliner
-  cohttp-lwt-unix
-  conduit-lwt-unix
+  cohttp-eio
   current
   current.cache
   current.term
   eio
-  lwt_eio
+  eio_main
+  eio.unix
   csv
   ansi
   fmt
   fpath
   logs
   lwt
-  lwt.unix
+  magic-mime
+  lwt_eio
   digestif
   mirage-crypto-rng
   mirage-crypto-rng.unix
-  multipart_form-lwt
+  multipart_form
   ppx_sexp_conv.runtime-lib
   prometheus
   prometheus-app

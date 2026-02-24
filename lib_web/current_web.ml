@@ -1,5 +1,3 @@
-open Lwt.Infix
-
 module User = User
 module Role = Role
 module Site = Site
@@ -12,7 +10,7 @@ let metrics ~engine = object
 
   method! private get _ctx =
     Current.Engine.(update_metrics engine);
-    Prometheus.CollectorRegistry.(collect default) >>= fun data ->
+    let data = Lwt_eio.run_lwt (fun () -> Prometheus.CollectorRegistry.(collect default)) in
     let body = Fmt.to_to_string Prometheus_app.TextFormat_0_0_4.output data in
     let headers =
       Cohttp.Header.init_with "Content-Type" "text/plain; version=0.0.4"
@@ -30,13 +28,13 @@ let set_confirm ~engine = object
     match List.assoc_opt "level" data |> Option.value ~default:[] with
     | ["none"] ->
       Current.Config.set_confirm config None;
-      Utils.Server.respond_redirect ~uri:(Uri.of_string "/") ()
+      Utils.respond_redirect ~uri:(Uri.of_string "/") ()
     | [level] ->
       begin match Current.Level.of_string level with
         | Error (`Msg msg) -> Context.respond_error ctx `Bad_request msg
         | Ok level ->
           Current.Config.set_confirm config (Some level);
-          Utils.Server.respond_redirect ~uri:(Uri.of_string "/") ()
+          Utils.respond_redirect ~uri:(Uri.of_string "/") ()
       end
     | _ -> Context.respond_error ctx `Bad_request "Missing level"
 end
@@ -65,44 +63,47 @@ let handle_request ~site _conn request body =
   let path = Uri.path uri |> Uri.pct_decode in
   Log.info (fun f -> f "HTTP %s %S" (Cohttp.Code.string_of_method meth) path);
   match Routes.match' site.Site.router ~target:path with
-  | Routes.NoMatch -> Utils.Server.respond_not_found ()
+  | Routes.NoMatch -> Utils.respond_not_found ()
   | (FullMatch resource) | (MatchWithTrailingSlash resource) ->
     match meth with
     | `GET -> resource#get_raw site request
     | `POST -> resource#post_raw site request body
     | (`HEAD | `PUT | `OPTIONS | `CONNECT | `TRACE | `DELETE | `PATCH | `Other _) ->
-      Utils.Server.respond_error ~status:`Bad_request ~body:"Bad method" ()
+      Utils.respond_error ~status:`Bad_request ~body:"Bad method" ()
 
 
-type t = 
+type t =
   { host : string option;
-    port : Conduit_lwt_unix.server }
+    port : int }
 
 let pp_mode f { host; port } =
-  let modes = Conduit_lwt_unix.sexp_of_server port in
-  Sexplib.Sexp.pp_hum f (Sexplib0.Sexp.List [(match host with None -> Atom "*:" | Some host -> Atom (host ^ ":")); modes])
-
-let default_mode = { host = None; port = `TCP (`Port 8080) }
-
-let ctx_of_host host = 
   match host with
-  | None -> Lwt.return None
-  | Some host ->
-   Lwt.bind (Conduit_lwt_unix.init ~src:host ()) 
-      (fun ctx -> Lwt.return (Some (Cohttp_lwt_unix.Net.init ~ctx ())))    
+  | None -> Fmt.pf f "*:%d" port
+  | Some host -> Fmt.pf f "%s:%d" host port
 
-let run ?(mode=default_mode) site =
-  let callback = handle_request ~site in
-  let config = Utils.Server.make ~callback () in
+let default_mode = { host = None; port = 8080 }
+
+let run ~sw ~net ?(mode=default_mode) site =
+  let callback conn request body writer =
+    handle_request ~site conn request body writer
+  in
+  let server = Cohttp_eio.Server.make ~callback () in
   Log.info (fun f -> f "Starting web server: %a" pp_mode mode);
-  Lwt.try_bind
-    (fun () -> Lwt.bind (ctx_of_host mode.host) (fun ctx -> Utils.Server.create ?ctx ~mode:mode.port config))
-    (fun () -> Lwt.return @@ Error (`Msg "Web-server stopped!"))
-    (function
-      | Unix.Unix_error(Unix.EADDRINUSE, "bind", _) ->
-         Lwt.return @@ Fmt.error_msg "Web-server failed.@ Another program is already using this port %a." pp_mode mode
-      | ex -> Lwt.reraise ex
-    )
+  let addr = match mode.host with
+    | None -> `Tcp (Eio.Net.Ipaddr.V4.any, mode.port)
+    | Some host ->
+      match Eio.Net.getaddrinfo_stream net host ~service:(string_of_int mode.port) with
+      | addr :: _ -> addr
+      | [] -> Fmt.failwith "Could not resolve host %S" host
+  in
+  let socket = Eio.Net.listen net ~sw ~backlog:128 ~reuse_addr:true addr in
+  match
+    Cohttp_eio.Server.run socket server
+      ~on_error:(fun exn -> Log.err (fun f -> f "Server error: %a" Fmt.exn exn))
+  with
+  | exception Unix.Unix_error(Unix.EADDRINUSE, "bind", _) ->
+    Fmt.error_msg "Web-server failed.@ Another program is already using this port %a." pp_mode mode
+  | () -> Error (`Msg "Web-server stopped!")
 
 open Cmdliner
 
@@ -122,7 +123,7 @@ let port =
     ~docv:"PORT"
     ["port"]
 
-let make host port = { host; port = `TCP (`Port port) }
+let make host port = { host; port }
 
 let cmdliner =
   Term.(const make $ host $ port)

@@ -48,7 +48,7 @@ let main env config mode capnp repo =
   Logs.app (fun f -> f "Wrote capability reference to %S" cap_file);
   let site = Current_web.Site.(v ~has_role:allow_all) ~name:program_name (Current_web.routes engine) in
   Eio.Fiber.fork ~sw (fun () -> Current.Engine.thread engine);
-  Lwt_eio.run_lwt (fun () -> Current_web.run ~mode site) |> ignore
+  Current_web.run ~sw ~net:(Eio.Stdenv.net env) ~mode site |> ignore
 
 (* Command-line parsing *)
 

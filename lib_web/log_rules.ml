@@ -1,7 +1,5 @@
 open Tyxml.Html
-open Lwt.Infix
 
-module Server = Cohttp_lwt_unix.Server
 module LM = Current.Log_matcher
 
 let render_row { LM.pattern; report; score } =
@@ -30,35 +28,24 @@ let test_pattern pattern =
   let recent_jobs = Lazy.force get_recent_jobs in
   let jobs = Current.Db.query recent_jobs Sqlite3.Data.[ INT 10000L ] in
   let n_jobs = List.length jobs in
-  let i = ref 0 in
-  jobs |> Lwt_list.filter_map_s (function
+  let results = jobs |> List.filter_map (function
       | Sqlite3.Data.[ TEXT job_id ] ->
-        begin
-          if !i = 0 then (
-            i := 100;
-            Lwt.pause ()
-          ) else (
-            decr i;
-            Lwt.return_unit
-          )
-        end >|= fun () ->
-        begin match Current.Job.log_path job_id with
-          | Ok path ->
-            let log_data =
-              let ch = open_in_bin (Fpath.to_string path) in
-              Fun.protect
-                (fun () -> really_input_string ch (in_channel_length ch))
-                ~finally:(fun () -> close_in ch)
-            in
-            Re.exec_opt re log_data |> Option.map (fun g ->
-                let text = Fmt.str "@[<v>%a@]" dump_groups (Re.Group.all g) in
-                job_id, text
-              )
-          | Error _ -> None
-        end
+        (match Current.Job.log_path job_id with
+         | Ok path ->
+           let log_data =
+             let ch = open_in_bin (Fpath.to_string path) in
+             Fun.protect
+               (fun () -> really_input_string ch (in_channel_length ch))
+               ~finally:(fun () -> close_in ch)
+           in
+           Re.exec_opt re log_data |> Option.map (fun g ->
+               let text = Fmt.str "@[<v>%a@]" dump_groups (Re.Group.all g) in
+               job_id, text
+             )
+         | Error _ -> None)
       | row -> Fmt.failwith "Bad row from get_recent_jobs: %a" Current.Db.dump_row row
     )
-  >|= fun results ->
+  in
   let open Tyxml.Html in
   match results with
   | [] -> [p [txt (Fmt.str "New pattern doesn't match anything in last %d jobs" n_jobs)]]
@@ -116,10 +103,10 @@ let render ?msg ?test ?(pattern="") ?(report="") ?(score="") ctx =
     | None -> []
     | Some msg -> [p [txt msg]]
   in
-  begin match test with
-    | None -> Lwt.return []
+  let test_results = match test with
+    | None -> []
     | Some p -> test_pattern p
-  end >>= fun test_results ->
+  in
   let csrf = Context.csrf ctx in
   Context.respond_ok ctx (message @ [
       form ~a:[a_action "/log-rules"; a_method `Post; a_class ["log-rules"]] [
@@ -171,24 +158,24 @@ let handle_post ctx data =
   let score = List.assoc_opt "score" data |> Option.value ~default:[] in
   if List.mem_assoc "remove" data then (
     match pattern with
-    | [""] -> Server.respond_error ~body:"Pattern can't be empty" ()
+    | [""] -> Utils.respond_error ~status:`Bad_request ~body:"Pattern can't be empty" ()
     | [pattern] ->
         begin match LM.remove_rule pattern with
           | Ok () -> render ctx ~msg:"Rule removed"
           | Error `Rule_not_found -> render ctx ~msg:"Rule not found" ~pattern
         end
     | _ ->
-      Server.respond_error ~body:"Bad form submission" ()
+      Utils.respond_error ~status:`Bad_request ~body:"Bad form submission" ()
   ) else if List.mem_assoc "add" data then (
     match validate_rule pattern report score with
     | Ok rule -> LM.add_rule rule; render ctx ~msg:"Rule added"
-    | Error body -> Server.respond_error ~body ()
+    | Error body -> Utils.respond_error ~status:`Bad_request ~body ()
   ) else if List.mem_assoc "test" data then (
     match pattern, report, score with
-    | [""], _, _ -> Server.respond_error ~body:"Pattern can't be empty" ()
+    | [""], _, _ -> Utils.respond_error ~status:`Bad_request ~body:"Pattern can't be empty" ()
     | [pattern], [report], [score] ->
       begin match Re.Pcre.re pattern with
-        | exception _ -> Server.respond_error ~body:"Invalid PCRE-format pattern" ()
+        | exception _ -> Utils.respond_error ~status:`Bad_request ~body:"Invalid PCRE-format pattern" ()
         | _ -> render ctx ~test:pattern ~pattern ~report ~score
       end
     | _ -> Context.respond_error ctx `Bad_request "Bad form submission"
@@ -216,14 +203,14 @@ let handle_post_multipart ctx elts =
               | _ -> i + 1, rules, (Fmt.str "Rule at line %d: Bad CSV entry" i) :: errors)
         in
         begin match validate with
-          | exception End_of_file -> Server.respond_error ~body:"Premature end of CSV file" ()
+          | exception End_of_file -> Utils.respond_error ~status:`Bad_request ~body:"Premature end of CSV file" ()
           | exception Csv.Failure (nrecord, nfield, msg) ->
-            Server.respond_error ~body:(Fmt.str "Rule at line %d, field %d: %s" nrecord nfield msg) ()
+            Utils.respond_error ~status:`Bad_request ~body:(Fmt.str "Rule at line %d, field %d: %s" nrecord nfield msg) ()
           | _, rules, [] ->
             List.iter LM.add_rule rules;
             render ctx ~msg:"Rules added"
           | _, _, errors ->
-            Server.respond_error ~body:(String.concat "\n" (List.rev errors)) ()
+            Utils.respond_error ~status:`Bad_request ~body:(String.concat "\n" (List.rev errors)) ()
         end
       | _ -> Context.respond_error ctx `Bad_request "Bad form submission"
     end

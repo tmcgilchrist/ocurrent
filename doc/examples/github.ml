@@ -68,7 +68,7 @@ let main config mode github repo =
   Current.Eio_env.eio_sw := Some sw;
   Lwt_eio.with_event_loop ~clock:(Eio.Stdenv.clock env) @@ fun _ ->
   Eio.Fiber.fork ~sw (fun () -> Current.Engine.thread engine);
-  Lwt_eio.run_lwt (fun () -> Current_web.run ~mode site) |> ignore
+  Current_web.run ~sw ~net:(Eio.Stdenv.net env) ~mode site |> ignore
 
 (* Command-line parsing *)
 

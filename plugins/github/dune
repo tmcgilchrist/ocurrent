@@ -4,6 +4,7 @@
   astring
   base64
   cmdliner
+  cohttp-eio
   cohttp-lwt-unix
   current
   current.cache

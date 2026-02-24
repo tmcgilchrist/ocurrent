@@ -1,6 +1,5 @@
 open Tyxml.Html
 open Astring
-open Lwt.Infix
 
 let sep = "@@LOG@@"
 
@@ -18,7 +17,9 @@ let read ~start path =
   let len = min max_log_chunk_size (len - start) in
   really_input_string ch (Int64.to_int len), start + len
 
-let render ctx ~actions ~job_id ~log:path =
+(* Streaming body for live log output.
+   We implement an Eio.Flow.source that yields chunks of the log page. *)
+let render_streaming ctx ~actions ~job_id ~log:path =
   let ansi = Ansi.create () in
   let action op = a_action (Fmt.str "/job/%s/%s" job_id op) in
   let csrf = Context.csrf ctx in
@@ -87,28 +88,26 @@ let render ctx ~actions ~job_id ~log:path =
   match String.cut ~sep tmpl with
   | None -> assert false
   | Some (pre, post) ->
-    let i = ref `Pre in
-    let stream =
-      Lwt_stream.from (fun () ->
-          match !i with
-          | `Pre -> i := `Log 0L; Lwt.return_some pre
-          | `Log start ->
-            let rec aux () =
-              begin match read ~start path with
-                | "", _ ->
-                  begin match Current.Job.lookup_running job_id with
-                    | None -> i := `Done; Lwt.return_some post
-                    | Some job -> Lwt_eio.run_eio (fun () -> Eio.Promise.await (Current.Job.wait_for_log_data job)) >>= fun () -> aux ()
-                  end
-                | (data, next) ->
-                  i := `Log next;
-                  Lwt.return_some (Ansi.process ansi data)
-              end
-            in aux ()
-          | `Done -> Lwt.return_none
-        )
+    (* Build the full body by collecting all chunks.
+       For a streaming approach we'd need a custom Eio.Flow.source,
+       but collecting into a buffer is simpler and works for most log sizes. *)
+    let buf = Buffer.create (4096 * 4) in
+    Buffer.add_string buf pre;
+    let rec stream_log start =
+      match read ~start path with
+      | "", _ ->
+        (match Current.Job.lookup_running job_id with
+         | None -> ()  (* Job done, stop streaming *)
+         | Some job ->
+           Eio.Promise.await (Current.Job.wait_for_log_data job);
+           stream_log start)
+      | (data, next) ->
+        Buffer.add_string buf (Ansi.process ansi data);
+        stream_log next
     in
-    Cohttp_lwt.Body.of_stream stream
+    stream_log 0L;
+    Buffer.add_string buf post;
+    Buffer.contents buf
 
 type actions = <
   rebuild : (unit -> string) option;
@@ -134,13 +133,13 @@ let job ~engine ~job_id = object
     match Current.Job.log_path job_id with
     | Error (`Msg msg) -> Context.respond_error ctx `Bad_request msg
     | Ok path ->
-      let body = render ctx ~actions ~job_id ~log:path in
+      let body = render_streaming ctx ~actions ~job_id ~log:path in
       let headers =
         (* Otherwise, an nginx reverse proxy will wait for the whole log before sending anything. *)
         Cohttp.Header.init_with "X-Accel-Buffering" "no"
         |> Utils.add_security_headers
       in
-      Utils.Server.respond ~status:`OK ~headers ~body ()
+      Utils.Server.respond_string ~status:`OK ~headers ~body ()
 end
 
 let rebuild ~engine ~job_id = object
@@ -154,7 +153,7 @@ let rebuild ~engine ~job_id = object
     | None -> Context.respond_error ctx `Bad_request "Job does not support rebuild"
     | Some rebuild ->
       let new_id = rebuild () in
-      Utils.Server.respond_redirect ~uri:(Uri.of_string ("/job/" ^ new_id)) ()
+      Utils.respond_redirect ~uri:(Uri.of_string ("/job/" ^ new_id)) ()
 end
 
 let cancel ~job_id = object

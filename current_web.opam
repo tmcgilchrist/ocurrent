@@ -50,17 +50,19 @@ depends: [
   "base64"
   "bos"
   "cmdliner" {>= "1.1.0"}
-  "cohttp-lwt-unix" {>= "6.0.0"}
-  "conduit-lwt-unix" {>= "2.2.2"}
+  "cohttp-eio" {>= "6.0.0"}
   "conf-graphviz"
   "csv" {>= "2.4"}
   "digestif" {>= "1.0.0"}
+  "eio" {>= "1.2"}
+  "eio_main"
   "fmt" {>= "0.8.9"}
   "fpath" {>= "0.7.3"}
   "logs" {>= "0.7.0"}
   "lwt" {>= "5.7"}
-  "mirage-crypto-rng" {>= "0.11.0"}
-  "multipart_form-lwt" {>= "0.4.0"}
+  "lwt_eio" {>= "0.5"}
+  "mirage-crypto-rng" {>= "1.0.0"}
+  "multipart_form" {>= "0.4.0"}
   "ppx_deriving" {>= "5.1"}
   "ppx_deriving_yojson" {>= "3.5.1"}
   "ppx_sexp_conv" {>= "v0.14.1"}

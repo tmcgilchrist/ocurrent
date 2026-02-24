@@ -17,37 +17,34 @@ module Sess = struct
       | Some expiry -> expiry
     in
     let key = Sqlite_session.generate ~expiry ~value backend in
-    Lwt.return { value; key; expiry_period = expiry; modified = true }
+    { value; key; expiry_period = expiry; modified = true }
 
   let clear backend session =
     Sqlite_session.clear backend session.key;
     session.value <- "";
     session.expiry_period <- 0L;
-    session.modified <- true;
-    Lwt.return_unit
+    session.modified <- true
 
   let of_key backend key =
     match Sqlite_session.get backend key with
     | Ok (value, expiry_period) ->
-      Lwt.return_ok { value; key; expiry_period; modified = false }
+      Ok { value; key; expiry_period; modified = false }
     | Error err ->
-      Lwt.return_error err
+      Error err
 
   let of_header backend cookie_key header =
     let cookies = Cohttp.Cookie.Cookie_hdr.extract header in
     match List.assoc_opt cookie_key cookies with
     | Some key ->
-      let open Lwt.Infix in
-      of_key backend key >|= (function
-        | Ok session -> Ok (Some session)
-        | Error err -> Error err)
+      (match of_key backend key with
+       | Ok session -> Ok (Some session)
+       | Error err -> Error err)
     | None ->
-      Lwt.return_ok None
+      Ok None
 
   let of_header_or_create ?expiry backend cookie_key default header =
-    let open Lwt.Infix in
-    of_header backend cookie_key header >>= function
-    | Ok (Some session) -> Lwt.return session
+    match of_header backend cookie_key header with
+    | Ok (Some session) -> session
     | _ -> generate ?expiry backend default
 
   let to_cookie_hdrs ?(discard=false) ?path ?domain ?secure ?http_only cookie_key session =
@@ -66,9 +63,12 @@ module Sess = struct
       [("vary", "cookie")]
 end
 
+(** Response type for all handlers: a cohttp-eio server response (writer -> unit). *)
+type response = Cohttp_eio.Server.response
+
 class type ['site] raw = object
-  method get_raw : 'site -> Cohttp.Request.t -> (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t
-  method post_raw : 'site -> Cohttp.Request.t -> Cohttp_lwt.Body.t -> (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t
+  method get_raw : 'site -> Cohttp.Request.t -> response
+  method post_raw : 'site -> Cohttp.Request.t -> Cohttp_eio.Body.t -> response
   method nav_link : string option
 end
 

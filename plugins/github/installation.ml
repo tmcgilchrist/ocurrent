@@ -42,16 +42,19 @@ let next headers =
     )
   |> Option.map (fun link -> link.Cohttp.Link.target)
 
-(* Internal Lwt function — called within Lwt_eio.run_lwt *)
-let list_repositories_lwt ~api ~token ~account =
-  let open Lwt.Infix in
+let list_repositories ~api ~token ~account =
   let headers = Cohttp.Header.init_with "Authorization" ("bearer " ^ token) in
   let headers = Cohttp.Header.add headers "accept" "application/vnd.github.machine-man-preview+json" in
+  let client = Api.make_client () in
   let rec aux uri =
     Log.debug (fun f -> f "Get repositories for %S from %a" account Uri.pp uri);
-    Cohttp_lwt_unix.Client.get ~headers uri >>= fun (resp, body) ->
-    Cohttp_lwt.Body.to_string body >>= fun body ->
-    match Cohttp.Response.status resp with
+    let resp, body =
+      Eio.Switch.run @@ fun sw ->
+      let resp, body = Cohttp_eio.Client.get client ~sw ~headers uri in
+      let body = Eio.Flow.read_all body in
+      (resp, body)
+    in
+    match Http.Response.status resp with
     | `OK ->
       let json = Yojson.Safe.from_string body in
       Log.debug (fun f -> f "@[<v2>Got response:@,%a@]" Yojson.Safe.pp json);
@@ -68,22 +71,18 @@ let list_repositories_lwt ~api ~token ~account =
           )
       in
       begin match next (Cohttp.Response.headers resp) with
-        | None -> Lwt.return repos
+        | None -> repos
         | Some target ->
-          aux target >|= fun next_repos ->
-          repos @ next_repos
+          repos @ aux target
       end
     | err -> Fmt.failwith "@[<v2>Error accessing GitHub installation API at %a: %s@,%s@]"
                Uri.pp uri
                (Cohttp.Code.string_of_status err)
                body
   in
-  aux list_repositories_endpoint >|= fun repos ->
+  let repos = aux list_repositories_endpoint in
   Prometheus.Gauge.set (Metrics.repositories_total account) (float_of_int (List.length repos));
   repos
-
-let list_repositories ~api ~token ~account =
-  Lwt_eio.run_lwt (fun () -> list_repositories_lwt ~api ~token ~account)
 
 let v ~iid ~account ~api =
   let read () =

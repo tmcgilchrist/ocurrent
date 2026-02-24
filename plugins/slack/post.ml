@@ -6,10 +6,23 @@ module Key = Current.String
 module Value = Current.String
 module Outcome = Current.Unit
 
+let https uri socket =
+  let host =
+    Uri.host uri
+    |> Option.map (fun h -> Domain_name.(host_exn (of_string_exn h)))
+  in
+  let authenticator = match Ca_certs.authenticator () with
+    | Ok a -> a
+    | Error (`Msg m) -> failwith m
+  in
+  let tls_config = match Tls.Config.client ~authenticator () with
+    | Ok c -> c
+    | Error (`Msg m) -> failwith m
+  in
+  Tls_eio.client_of_flow tls_config ?host socket
+
 let publish t job _key message =
   Current.Job.start job ~level:Current.Level.Above_average;
-  Lwt_eio.run_lwt @@ fun () ->
-  let open Lwt.Infix in
   let headers = Cohttp.Header.of_list [
       "Content-type", "application/json";
     ]
@@ -18,13 +31,16 @@ let publish t job _key message =
       "text", `String message;
     ]
     |> Yojson.to_string
-    |> Cohttp_lwt.Body.of_string
+    |> Cohttp_eio.Body.of_string
   in
-  Cohttp_lwt_unix.Client.post ~headers ~body t >>= fun (resp, _body) ->
-  match resp.Cohttp.Response.status with
-  | `OK -> Lwt.return @@ Ok ()
+  let net = Current.Eio_env.net () in
+  let client = Cohttp_eio.Client.make ~https:(Some https) net in
+  Eio.Switch.run @@ fun sw ->
+  let resp, _body = Cohttp_eio.Client.post client ~sw ~headers ~body t in
+  match Http.Response.status resp with
+  | `OK -> Ok ()
   | err ->
-     Lwt.return @@ Fmt.error_msg "Slack post failed: %s" (Cohttp.Code.string_of_status err)
+     Fmt.error_msg "Slack post failed: %s" (Cohttp.Code.string_of_status err)
 
 
 let pp f (key, value) = Fmt.pf f "Post %s: %s" key value

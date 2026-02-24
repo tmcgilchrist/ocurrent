@@ -39,6 +39,7 @@ let main env config mode capnp repo =
   let restore = Capnp_rpc_net.Restorer.single service_id (Rpc.engine engine) in
   Eio.Switch.run @@ fun sw ->
   Current.Eio_env.eio_sw := Some sw;
+  Current.Eio_env.eio_net := Some (Eio.Stdenv.net env);
   Lwt_eio.with_event_loop ~clock:(Eio.Stdenv.clock env) @@ fun _ ->
   let vat = Capnp_rpc_unix.serve ~sw ~restore capnp in
   let uri = Capnp_rpc_unix.Vat.sturdy_uri vat service_id in

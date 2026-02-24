@@ -2,14 +2,15 @@
  (public_name current_slack)
  (name current_slack)
  (libraries
-  cohttp-lwt-unix
+  ca-certs
+  cohttp-eio
   current
   current.cache
   current.term
+  eio
   fmt
   logs
-  lwt
-  lwt.unix
-  lwt_eio
+  mirage-crypto-rng.unix
+  tls-eio
   uri
   yojson))

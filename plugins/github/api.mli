@@ -1,5 +1,9 @@
 (* Public API; see Current_github.mli for details of these: *)
 
+val make_client : unit -> Cohttp_eio.Client.t
+(** [make_client ()] creates a cohttp-eio HTTPS client using the system CA store.
+    Requires [Current.Eio_env.eio_net] to be set. *)
+
 module Status : sig
   type t
   type state = [`Error | `Failure | `Pending | `Success ]

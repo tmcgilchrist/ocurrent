@@ -57,17 +57,20 @@ type t = {
 
 let webhook_secret t = t.webhook_secret
 
-(* Internal Lwt function — called within Lwt_eio.run_lwt *)
 let http { app_id; key; _ } op uri =
-  let open Lwt.Infix in
   let iat = truncate @@ Unix.gettimeofday () in
   let jwt = Token.encode ~key ~iat ~app_id in
   let headers = Cohttp.Header.init_with "Authorization" ("bearer " ^ jwt) in
   let headers = Cohttp.Header.add headers "accept" "application/vnd.github.machine-man-preview+json" in
   Log.debug (fun f -> f "API call on %a" Uri.pp uri);
-  op ~headers uri >>= fun (resp, body) ->
-  Cohttp_lwt.Body.to_string body >|= fun body ->
-  match Cohttp.Response.status resp with
+  let client = Api.make_client () in
+  let resp, body =
+    Eio.Switch.run @@ fun sw ->
+    let resp, body = op client ~sw ~headers uri in
+    let body = Eio.Flow.read_all body in
+    (resp, body)
+  in
+  match Http.Response.status resp with
   | `OK | `Created ->
     let json = Yojson.Safe.from_string body in
     Log.debug (fun f -> f "@[<v2>Got response:@,%a@]" Yojson.Safe.pp json);
@@ -77,17 +80,15 @@ let http { app_id; key; _ } op uri =
              (Cohttp.Code.string_of_status err)
              body
 
-let get ~headers uri = Cohttp_lwt_unix.Client.get ~headers uri
-let post ~headers uri = Cohttp_lwt_unix.Client.post ~headers uri
+let get client ~sw ~headers uri = Cohttp_eio.Client.get client ~sw ~headers uri
+let post client ~sw ~headers uri = Cohttp_eio.Client.post client ~sw ~headers uri
 
 let minute = 60.0
 
 let get_token app iid =
   let uri = access_tokens_endpoint iid in
   let now = Unix.gettimeofday () in
-  let (_resp, json) =
-    Lwt_eio.run_lwt (fun () -> http app post uri)
-  in
+  let (_resp, json) = http app post uri in
   let open Yojson.Safe.Util in
   let token = Ok (json |> member "token" |> to_string) in
   (* The token is valid for 60 minutes, so request a new one after 50 minutes. *)
@@ -104,42 +105,36 @@ let next headers =
 
 let get_installations app =
   try
-    let installs =
-      Lwt_eio.run_lwt (fun () ->
-        let open Lwt.Infix in
-        let rec aux uri =
-          http app get uri >>= fun (resp, json) ->
-          let open Yojson.Safe.Util in
-          let installs =
-            json |> to_list |> List.filter_map (fun json ->
-                let id = json |> member "id" |> to_int in
-                let account = json |> member "account" |> member "login" |> to_string in
-                if Allowlist.mem account app.allowlist then (
-                  Log.info (fun f -> f "Found installation %d for %S" id account);
-                  let repository_selection = json |> member "repository_selection" |> to_string in
-                  match repository_selection with
-                  | "selected" -> Some (id, account)
-                  | "all" ->
-                    Log.warn (fun f -> f "Installation %S has selected all repositories - skipping as probably a mistake" account);
-                    None
-                  | x ->
-                    Log.warn (fun f -> f "Installation %S has unknown repository_selection %S - skipping" account x);
-                    None
-                ) else (
-                  Log.warn (fun f -> f "Installation %d for %S : account not on allowlist!" id account);
-                  None
-                )
-              )
-          in
-          match next (Cohttp.Response.headers resp) with
-          | None -> Lwt.return installs
-          | Some target ->
-            aux target >|= fun next_installs ->
-            installs @ next_installs
-        in
-        aux list_installations_endpoint)
+    let rec aux uri =
+      let (resp, json) = http app get uri in
+      let open Yojson.Safe.Util in
+      let installs =
+        json |> to_list |> List.filter_map (fun json ->
+            let id = json |> member "id" |> to_int in
+            let account = json |> member "account" |> member "login" |> to_string in
+            if Allowlist.mem account app.allowlist then (
+              Log.info (fun f -> f "Found installation %d for %S" id account);
+              let repository_selection = json |> member "repository_selection" |> to_string in
+              match repository_selection with
+              | "selected" -> Some (id, account)
+              | "all" ->
+                Log.warn (fun f -> f "Installation %S has selected all repositories - skipping as probably a mistake" account);
+                None
+              | x ->
+                Log.warn (fun f -> f "Installation %S has unknown repository_selection %S - skipping" account x);
+                None
+            ) else (
+              Log.warn (fun f -> f "Installation %d for %S : account not on allowlist!" id account);
+              None
+            )
+          )
+      in
+      match next (Cohttp.Response.headers resp) with
+      | None -> installs
+      | Some target ->
+        installs @ aux target
     in
-    Ok installs
+    Ok (aux list_installations_endpoint)
   with ex ->
     Error (`Msg (Fmt.str "Failed to get GitHub installations: %a" Fmt.exn ex))
 

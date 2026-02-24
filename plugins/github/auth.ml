@@ -34,24 +34,31 @@ end
 let make_login_uri t ~csrf =
   Endpoint.authorize ~scopes:t.scopes ~state:csrf t
 
-(* These functions use Lwt HTTP client calls and are wrapped with Lwt_eio.run_lwt at the call site *)
 let get_access_token t ~state code =
-  let open Lwt.Infix in
   let headers = Cohttp.Header.init_with "Accept" "application/json" in
-  Cohttp_lwt_unix.Client.post ~headers (Endpoint.access_token t ~state code) >>= fun (resp, body) ->
-  Cohttp_lwt.Body.to_string body >|= fun body ->
-  match Cohttp.Response.status resp with
+  let client = Api.make_client () in
+  let resp, body =
+    Eio.Switch.run @@ fun sw ->
+    let resp, body = Cohttp_eio.Client.post client ~sw ~headers (Endpoint.access_token t ~state code) in
+    let body = Eio.Flow.read_all body in
+    (resp, body)
+  in
+  match Http.Response.status resp with
   | `OK ->
     let json = Yojson.Safe.from_string body in
     Ok (Yojson.Safe.Util.(json |> member "access_token" |> to_string))
   | err -> Error (err, body)
 
 let get_user token =
-  let open Lwt.Infix in
   let headers = Cohttp.Header.init_with "Authorization" ("token " ^ token) in
-  Cohttp_lwt_unix.Client.get ~headers Endpoint.user >>= fun (resp, body) ->
-  Cohttp_lwt.Body.to_string body >|= fun body ->
-  match Cohttp.Response.status resp with
+  let client = Api.make_client () in
+  let resp, body =
+    Eio.Switch.run @@ fun sw ->
+    let resp, body = Cohttp_eio.Client.get client ~sw ~headers Endpoint.user in
+    let body = Eio.Flow.read_all body in
+    (resp, body)
+  in
+  match Http.Response.status resp with
   | `OK ->
     let json = Yojson.Safe.from_string body in
     let github_user = Yojson.Safe.Util.(json |> member "login" |> to_string) in
@@ -92,12 +99,12 @@ let login t : Current_web.Resource.t = object
         if state <> Current_web.Context.csrf ctx then (
           respond_error ~status:`Bad_request ~body:"Bad CSRF token" ()
         ) else (
-          match Lwt_eio.run_lwt (fun () -> get_access_token t ~state code) with
+          match get_access_token t ~state code with
           | Error (status, msg) ->
             Log.warn (fun f -> f "Failed to get OAuth token from GitHub: %s: %s" (Cohttp.Code.string_of_status status) msg);
             respond_error ~status:`Internal_server_error ~body:"Failed to get token" ()
           | Ok token ->
-            match Lwt_eio.run_lwt (fun () -> get_user token) with
+            match get_user token with
             | Error (status, msg) ->
               Log.warn (fun f -> f "Failed to get user details from GitHub: %s: %s" (Cohttp.Code.string_of_status status) msg);
               respond_error ~status:`Internal_server_error ~body:"Failed to get user details" ()

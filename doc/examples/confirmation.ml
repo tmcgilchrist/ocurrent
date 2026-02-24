@@ -60,6 +60,7 @@ let main mode repo =
     Eio_main.run @@ fun env ->
     Eio.Switch.run @@ fun sw ->
     Current.Eio_env.eio_sw := Some sw;
+    Current.Eio_env.eio_net := Some (Eio.Stdenv.net env);
     Lwt_eio.with_event_loop ~clock:(Eio.Stdenv.clock env) @@ fun _ ->
     Eio.Fiber.fork ~sw (fun () -> Current.Engine.thread engine);
     Current_web.run ~sw ~net:(Eio.Stdenv.net env) ~mode site |> ignore

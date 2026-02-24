@@ -183,6 +183,7 @@ let () =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   Current.Eio_env.eio_sw := Some sw;
+  Current.Eio_env.eio_net := Some (Eio.Stdenv.net env);
   Current.Job.sleep := (fun d -> Eio.Time.sleep (Eio.Stdenv.clock env) d);
   Lwt_eio.with_event_loop ~clock:(Eio.Stdenv.clock env) @@ fun _ ->
   Alcotest.run "current-git"

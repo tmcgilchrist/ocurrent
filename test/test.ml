@@ -362,9 +362,10 @@ let test_observe () =
     raise Exit
 
 let () =
-  Eio_main.run @@ fun _env ->
+  Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   Current.Eio_env.eio_sw := Some sw;
+  Current.Eio_env.eio_net := Some (Eio.Stdenv.net env);
   Alcotest.run "test" [
     "pipelines", [
       Driver.test_case_gc "v1"          test_v1;

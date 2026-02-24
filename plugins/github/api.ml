@@ -3,6 +3,25 @@ open Current.Syntax
 (* Limit updates to one at a time for now. *)
 let pool = Current.Pool.create ~label:"github" 1
 
+let https uri socket =
+  let host =
+    Uri.host uri
+    |> Option.map (fun h -> Domain_name.(host_exn (of_string_exn h)))
+  in
+  let authenticator = match Ca_certs.authenticator () with
+    | Ok a -> a
+    | Error (`Msg m) -> failwith m
+  in
+  let tls_config = match Tls.Config.client ~authenticator () with
+    | Ok c -> c
+    | Error (`Msg m) -> failwith m
+  in
+  Tls_eio.client_of_flow tls_config ?host socket
+
+let make_client () =
+  let net = Current.Eio_env.net () in
+  Cohttp_eio.Client.make ~https:(Some https) net
+
 (* When we get a webhook event, we fire the condition for that repository `owner/name`, if any. *)
 let webhook_cond = Hashtbl.create 10
 
@@ -438,21 +457,20 @@ let exec_graphql ?variables t query =
        | Some v -> ["variables", `Assoc v])
     )
     |> Yojson.Safe.to_string
-    |> Cohttp_lwt.Body.of_string
+    |> Cohttp_eio.Body.of_string
   in
   match get_token t with
   | Error (`Msg m) -> failwith m
   | Ok token ->
     let headers = Cohttp.Header.init_with "Authorization" ("bearer " ^ token) in
+    let client = make_client () in
     let resp, body =
-      Lwt_eio.run_lwt @@ fun () ->
-      let open Lwt.Infix in
-      Cohttp_lwt_unix.Client.post ~headers ~body graphql_endpoint >>=
-      fun (resp, body) ->
-      Cohttp_lwt.Body.to_string body >|= fun body ->
+      Eio.Switch.run @@ fun sw ->
+      let resp, body = Cohttp_eio.Client.post client ~sw ~headers ~body graphql_endpoint in
+      let body = Eio.Flow.read_all body in
       (resp, body)
     in
-    match Cohttp.Response.status resp with
+    match Http.Response.status resp with
     | `OK ->
       let json = Yojson.Safe.from_string body in
       let open Yojson.Safe.Util in
@@ -924,30 +942,26 @@ module Commit = struct
         Current.Job.log job "@[<v2>POST %a:@,%a@]"
           Uri.pp uri
           (Yojson.Safe.pretty_print ~std:true) body;
-        let body = body |> Yojson.Safe.to_string |> Cohttp_lwt.Body.of_string in
-        Lwt_eio.run_lwt @@ fun () ->
-        Lwt.try_bind
-          (fun () ->
-            let open Lwt.Infix in
-             Cohttp_lwt_unix.Client.post ~headers ~body uri >>= fun (resp, body) ->
-             Cohttp_lwt.Body.to_string body >|= fun body -> (resp, body)
-          )
-          (fun (resp, body) ->
-             match Cohttp.Response.status resp with
-             | `Created -> Lwt.return (Ok ())
-             | err ->
-               Log.warn (fun f -> f "@[<v2>%a failed: %s@,%s@]"
-                            pp (key, status)
-                            (Cohttp.Code.string_of_status err)
-                            body);
-               Lwt.return (Error (`Msg "Failed to set GitHub status"))
-          )
-          (fun ex ->
-               Log.warn (fun f -> f "@[<v2>%a failed: %a@]"
-                            pp (key, status)
-                            Fmt.exn ex);
-               Lwt.return (Error (`Msg "Failed to set GitHub status"))
-          )
+        let body = body |> Yojson.Safe.to_string |> Cohttp_eio.Body.of_string in
+        let client = make_client () in
+        begin try
+          Eio.Switch.run @@ fun sw ->
+          let resp, body = Cohttp_eio.Client.post client ~sw ~headers ~body uri in
+          let body = Eio.Flow.read_all body in
+          match Http.Response.status resp with
+          | `Created -> Ok ()
+          | err ->
+            Log.warn (fun f -> f "@[<v2>%a failed: %s@,%s@]"
+                         pp (key, status)
+                         (Cohttp.Code.string_of_status err)
+                         body);
+            Error (`Msg "Failed to set GitHub status")
+        with ex ->
+          Log.warn (fun f -> f "@[<v2>%a failed: %a@]"
+                       pp (key, status)
+                       Fmt.exn ex);
+          Error (`Msg "Failed to set GitHub status")
+        end
   end
 
   module Set_status_cache = Current_cache.Output(Set_status)
@@ -1022,11 +1036,14 @@ module Anonymous = struct
 
   let query_head { Repo_id.owner; name } gref =
     let uri = ref_endpoint ~owner ~name gref in
-    Lwt_eio.run_lwt @@ fun () ->
-    let open Lwt.Infix in
-    Cohttp_lwt_unix.Client.get uri >>= fun (resp, body) ->
-    Cohttp_lwt.Body.to_string body >|= fun body ->
-    match Cohttp.Response.status resp with
+    let client = make_client () in
+    let resp, body =
+      Eio.Switch.run @@ fun sw ->
+      let resp, body = Cohttp_eio.Client.get client ~sw uri in
+      let body = Eio.Flow.read_all body in
+      (resp, body)
+    in
+    match Http.Response.status resp with
     | `OK | `Created ->
       let json = Yojson.Safe.from_string body in
       Log.debug (fun f -> f "@[<v2>Got response:@,%a@]" Yojson.Safe.pp json);

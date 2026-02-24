@@ -60,6 +60,7 @@ run steps in parallel where possible.")
   duration
   (eio (>= 1.2))
   eio_main
+  eio_unix
   (fmt (>= 0.8.9))
   (fpath (>= 0.7.3))
   (logs (>= 0.7.0))
@@ -191,21 +192,25 @@ PRs and branches.")
   (ocaml (>= 5.2.0))
   (astring (>= 0.8.5))
   (base64 (>= 3.4.0))
+  ca-certs
   (cmdliner (>= 1.1.0))
-  (cohttp-lwt-unix (>= 6.0.0))
+  (cohttp-eio (>= 6.0.0))
   (digestif (>= 1.0.0))
   duration
+  (eio (>= 1.2))
   (fmt (>= 0.8.9))
   (github-unix (>= 4.4.0))
   (logs (>= 0.7.0))
   (lwt (>= 5.7))
+  (lwt_eio (>= 0.5))
   mirage-crypto-pk
+  mirage-crypto-rng
   (ppx_deriving_yojson (>= 3.6.1))
   (prometheus (>= 0.7))
   ptime
   (result (>= 1.5))
   (rresult (>= 0.6.0))
-  (tls-lwt (>= 0.16.0))
+  (tls-eio (>= 2.0.0))
   (tyxml (>= 4.6.0))
   (uri (>= 4.0.0))
   (x509 (>= 0.10.0))
@@ -271,11 +276,13 @@ It can post messages to slack channels.")
  (depends
   (current (= :version))
   (ocaml (>= 5.2.0))
-  (cohttp-lwt-unix (>= 6.0.0))
+  ca-certs
+  (cohttp-eio (>= 6.0.0))
+  (eio (>= 1.2))
   (fmt (>= 0.8.9))
   (logs (>= 0.7.0))
-  (lwt (>= 5.7))
-  (tls-lwt (>= 0.16.0))
+  mirage-crypto-rng
+  (tls-eio (>= 2.0.0))
   (uri (>= 4.0.0))
   yojson))
 

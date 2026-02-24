@@ -403,6 +403,8 @@ end
 (** Shared EIO environment state for background fiber management. *)
 module Eio_env : sig
   val eio_sw : Eio.Switch.t option ref
+  val eio_net : Eio_unix.Net.t option ref
+  val net : unit -> Eio_unix.Net.t
   val fork_background : (unit -> unit) -> unit
   val drain_pending_forks : unit -> unit
   val timestamp : (unit -> float) ref

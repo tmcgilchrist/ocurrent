@@ -3,9 +3,9 @@
  (libraries
   astring
   base64
+  ca-certs
   cmdliner
   cohttp-eio
-  cohttp-lwt-unix
   current
   current.cache
   current.term
@@ -22,9 +22,11 @@
   lwt_eio
   digestif
   mirage-crypto-pk
+  mirage-crypto-rng.unix
   prometheus
   result
   rresult
+  tls-eio
   uri
   x509
   tyxml

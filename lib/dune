@@ -8,6 +8,7 @@
   current_incr
   duration
   eio
+  eio.unix
   eio_main
   fmt
   fpath
